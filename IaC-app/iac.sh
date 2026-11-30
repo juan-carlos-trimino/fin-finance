@@ -32,6 +32,9 @@ display_help() {
   printf "  -b, --build             Build the image (deploy only)\n"
   printf "  -n, --no-build          Use an image from the repo (deploy only)\n"
   printf "                          (The image has to exist in the repo)\n"
+  printf "  -c, --purge-cert-crds   Delete cluster-wide cert-manager CRDs after destroy (destroy only)\n"
+  printf "                          (WARNING: Removes all Certificates/Issuers across the cluster;\n"
+  printf "                          use only when decommissioning a single-purpose cluster)\n"
   printf "  -e, --empty-dir         Use empty-dir (deploy only)\n"
   printf "  -i, --persistent-disk   Use persistent disk (deploy only)\n"
   printf "  -d, --postgres          Use the postgres database (deploy only)\n"
@@ -68,6 +71,7 @@ check_options() {
   action=""
   build_image=""
   app_version=""
+  purge_cert_crds=false
   use_postgres=false
   enable_pprof=false
   use_gateway=false
@@ -122,6 +126,10 @@ check_options() {
         [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
         [[ -z "$build_image" ]] || { printf "Error: Cannot combine -b/--build and -n/--no-build\n" >&2; exit 1; }
         build_image=false
+        ;;
+      -c|--purge-cert-crds)
+        [[ "$command" == "destroy" ]] || { printf "Error: %s is only valid with 'destroy'\n" "$flag" >&2; exit 1; }
+        purge_cert_crds=true
         ;;
       -e|--empty-dir)
         [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
@@ -208,6 +216,46 @@ printf "Starting deployment...\n"
 start_time=$(date)
 printf "$start_time\n"
 printf '****************************\n\n'
+# Verify all variables are bound
+: "$action"
+: "$build_image"
+: "$app_version"
+: "$use_postgres"
+: "$enable_pprof"
+: "$use_gateway"
+: "$persistent_disk"
+: "$empty_dir"
+#
+printf "*********************\n"
+printf "Debug - variables    \n"
+printf "*********************\n"
+printf "action = $action\n"
+printf "build_image = $build_image\n"
+printf "app_version = $app_version\n"
+printf "use_postgres = $use_postgres\n"
+printf "enable_pprof = $enable_pprof\n"
+printf "use_gatewate = $use_gateway\n"
+printf "persistent_disk = $persistent_disk\n"
+printf "empty_dir = $empty_dir\n\n"
+#
+common_vars=(
+  -var "db_postgres=$use_postgres"
+  -var "pprof=$enable_pprof"
+  -var "reverse_proxy=$use_gateway"
+  -var "persistent_disk=$persistent_disk"
+  -var "empty_dir=$empty_dir"
+)
+# It checks whether the string is non-empty (-n), so when build_image="", the condition is false and that common_vars+=(...)
+# line is completely skipped.
+if [[ -n "$build_image" ]];
+then
+  common_vars+=(-var "build_image=$build_image")
+fi
+#
+if [[ -n "$app_version" ]];
+then
+  common_vars+=(-var "app_version=$app_version")
+fi
 printf "*************************************************************\n"
 printf "Creating the directory structure for the Terraform state file\n"
 printf "*************************************************************\n"
@@ -220,23 +268,16 @@ then
   printf "******************************\n"
   printf "Removing the infrastructure...\n"
   printf "******************************\n"
+  if [[ -f "${script_dir}/last-deploy.tfvars" ]];
+  then
+    destroy_vars=(-var-file="${script_dir}/last-deploy.tfvars")
+  else
+    destroy_vars=("${common_vars[@]}" -var "k8s_crds=false")
+  fi
   # Terraform automatically loads ANY file ending in .auto.tfvars during EVERY command (plan, apply, and destroy); hence, you
   # explicitly pass -var-file="last-deploy.tfvars" to terraform destroy. Only destroy ever reads the saved file -- zero risk
   # of plan or apply accidentally picking up stale flags from a previous deployment.
-  terraform -chdir="${script_dir}" "$action" "${tf_args[@]}" -var-file="last-deploy.tfvars"
-  # See https://cert-manager.io/docs/installation/helm/
-  # Uncomment and delete them (with --ignore-not-found=true) only when you are decommissioning a dedicated, single-purpose cluster
-  # environment and want a 100% clean slate.
-  # printf "\n*****************************\n"
-  # printf "Deleting cert-manager's CRDs.\n"
-  # printf "*****************************\n"
-  # kubectl delete crd \
-  #   issuers.cert-manager.io \
-  #   clusterissuers.cert-manager.io \
-  #   certificates.cert-manager.io \
-  #   certificaterequests.cert-manager.io \
-  #   orders.acme.cert-manager.io \
-  #   challenges.acme.cert-manager.io
+  terraform -chdir="${script_dir}" "$action" "${tf_args[@]}" "${destroy_vars[@]}"
   printf "\n*****************************\n"
   printf "Deleting traefik's CRDs.\n"
   printf "*****************************\n"
@@ -266,32 +307,28 @@ then
     #   grpcroutes.gateway.networking.k8s.io \
     #   httproutes.gateway.networking.k8s.io \
     #   referencegrants.gateway.networking.k8s.io
+
+  if [[ "${purge_cert_crds}" == true ]];
+  then
+    # See https://cert-manager.io/docs/installation/helm/
+    # Delete them only when you are decommissioning a dedicated, single-purpose cluster environment and want a
+    # 100% clean slate.
+    printf "\n*****************************\n"
+    printf "Deleting cert-manager's CRDs.\n"
+    printf "*****************************\n"
+    kubectl delete crd --ignore-not-found=true \
+      issuers.cert-manager.io \
+      clusterissuers.cert-manager.io \
+      certificates.cert-manager.io \
+      certificaterequests.cert-manager.io \
+      orders.acme.cert-manager.io \
+      challenges.acme.cert-manager.io
+  fi
+  # The -f (--force) flag tells rm to silently ignore nonexistent files.
   rm -f "${script_dir}/last-deploy.tfvars"
   print_time_elapsed "$start_time"
 elif [ "$1" == "deploy" ]
 then
-  # Verify all variables are bound
-  : "$action"
-  : "$build_image"
-  : "$app_version"
-  : "$use_postgres"
-  : "$enable_pprof"
-  : "$use_gateway"
-  : "$persistent_disk"
-  : "$empty_dir"
-  #
-  printf "*********************\n"
-  printf "Debug - variables    \n"
-  printf "*********************\n"
-  printf "action = $action\n"
-  printf "build_image = $build_image\n"
-  printf "app_version = $app_version\n"
-  printf "use_postgres = $use_postgres\n"
-  printf "enable_pprof = $enable_pprof\n"
-  printf "use_gatewate = $use_gateway\n"
-  printf "persistent_disk = $persistent_disk\n"
-  printf "empty_dir = $empty_dir\n\n"
-  #
   printf "*****************\n"
   printf "Current directory\n"
   printf "*****************\n"
@@ -331,16 +368,8 @@ then
             -reconfigure \
             -input=false \
             -backend-config="path=${tfstate_dir}/terraform.tfstate"
-  common_vars=(
-    -var "build_image=$build_image"
-    -var "app_version=$app_version"
-    -var "db_postgres=$use_postgres"
-    -var "pprof=$enable_pprof"
-    -var "reverse_proxy=$use_gateway"
-    -var "persistent_disk=$persistent_disk"
-    -var "empty_dir=$empty_dir"
-  )
   # Only run this step when the Traefik CRD is not already present in the cluster.
+  # See 'variable k8s_crds' in variables.tf for more information.
   if [[ "$use_gateway" == "true" ]] && ! kubectl get crd ingressroutes.traefik.io &>/dev/null;
   then
     printf "\n*****************************************\n"
