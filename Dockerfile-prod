@@ -20,6 +20,7 @@ COPY ./src/config ./config/
 COPY ./databases ./databases/
 COPY ./src/finances ./finances/
 COPY ./src/mathutil ./mathutil/
+COPY ./src/renderer ./renderer/
 COPY ./src/security ./security/
 COPY ./src/webfinances ./webfinances/
 
