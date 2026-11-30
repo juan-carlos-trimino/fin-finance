@@ -8,6 +8,11 @@ locals {
   issuer_name = "le-acme-issuer"
   tls_store = "default"
   tls_options = "tlsoptions"
+  # If var.k8s_crds=true, we are running Phase 1 (creating the CRDs).
+  create_traefik_resources = var.reverse_proxy && !var.k8s_crds
+  create_app_persistent = var.persistent_disk && !var.k8s_crds ? 1 : 0
+  create_app_empty = var.empty_dir && !var.k8s_crds ? 1 : 0
+  create_postgres = var.db_postgres && !var.k8s_crds ? 1 : 0
   ##################
   # Ingress Routes #
   ##################
@@ -31,7 +36,9 @@ locals {
   svc_gateway = "fin-gateway"
   svc_error_page = "fin-error-page"
   svc_traefik = "fin-traefik"
+  svc_redis = "fin-redis"
   statefulset_postgres_master = "fin-postgres-master"
+  statefulset_redis = "fin-redis"
   service_name_postgres_master = "fin-postgres-master-headless"
   statefulset_postgres_replica = "fin-postgres-replica"
   job_postgres_sql = "fin-postgres-sql-job"
@@ -64,7 +71,7 @@ module "traefik" {
 }
 
 module "middleware-gateway-basic-auth" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-gateway-basic-auth"
   app_name = var.app_name
   namespace = local.namespace
@@ -74,7 +81,7 @@ module "middleware-gateway-basic-auth" {
 }
 
 module "middleware-dashboard-basic-auth" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-dashboard-basic-auth"
   app_name = var.app_name
   namespace = local.namespace
@@ -85,7 +92,7 @@ module "middleware-dashboard-basic-auth" {
 }
 
 module "middleware-compress" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-compress"
   app_name = var.app_name
   namespace = local.namespace
@@ -93,7 +100,7 @@ module "middleware-compress" {
 }
 
 module "middleware-rate-limit" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-rate-limit"
   app_name = var.app_name
   namespace = local.namespace
@@ -104,7 +111,7 @@ module "middleware-rate-limit" {
 }
 
 module "middleware-security-headers" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-security-headers"
   app_name = var.app_name
   namespace = local.namespace
@@ -112,7 +119,7 @@ module "middleware-security-headers" {
 }
 
 module "middleware-redirect-https" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-redirect-https"
   app_name = var.app_name
   namespace = local.namespace
@@ -120,7 +127,7 @@ module "middleware-redirect-https" {
 }
 
 module "tlsstore" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/tlsstore"
   app_name = var.app_name
   namespace = "default"
@@ -129,7 +136,7 @@ module "tlsstore" {
 }
 
 module "tlsoptions" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/tlsoptions"
   app_name = var.app_name
   namespace = local.namespace
@@ -137,7 +144,7 @@ module "tlsoptions" {
 }
 
 module "ingress-route" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/ingress-route"
   app_name = var.app_name
   namespace = local.namespace
@@ -169,7 +176,7 @@ module "cert-manager" {
 }
 
 module "acme-issuer" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/cert-manager/acme-issuer"
   app_name = var.app_name
   namespace = local.namespace
@@ -185,7 +192,7 @@ module "acme-issuer" {
 }
 
 module "certificate" {
-  count = var.reverse_proxy && !var.k8s_crds ? 1 : 0
+  count = local.create_traefik_resources ? 1 : 0
   source = "./modules/traefik/cert-manager/certificates"
   app_name = var.app_name
   namespace = local.namespace
@@ -227,7 +234,7 @@ replicas is assigned to a second node during deployment. In this case, the appli
 deployed, but the issue is the same as with the single replica.
 ***/
 module "fin-finances-persistent" {
-  count = var.persistent_disk && !var.k8s_crds ? 1 : 0
+  count = local.create_app_persistent ? 1 : 0
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/deployment"
   dir_path = ".."
@@ -500,7 +507,7 @@ module "fin-finances-persistent" {
 }
 
 module "fin-finances-empty" {  # Using emptyDir.
-  count = var.empty_dir && !var.k8s_crds ? 1 : 0
+  count = local.create_app_empty ? 1 : 0
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/deployment"
   dir_path = ".."
@@ -768,7 +775,7 @@ module "fin-finances-empty" {  # Using emptyDir.
 }
 
 module "fin-PostgresMaster" {
-  count = var.db_postgres && !var.k8s_crds ? 1 : 0
+  count = local.create_postgres ? 1 : 0
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/statefulset"
   #
@@ -1174,7 +1181,7 @@ module "fin-PostgresMaster" {
 }
 
 module "fin-PostgresReplica" {
-  count = var.db_postgres && !var.k8s_crds ? /*1*/0 : 0
+  count = local.create_postgres ? /*1*/0 : 0
   depends_on = [
     module.fin-PostgresMaster
   ]
@@ -1496,7 +1503,7 @@ module "fin-PostgresReplica" {
 }
 
 module "fin-PostgresBackup" {
-  count = var.db_postgres && !var.k8s_crds ? /*1*/0 : 0
+  count = local.create_postgres ? /*1*/0 : 0
   depends_on = [
     module.fin-PostgresMaster
   ]
@@ -1713,7 +1720,131 @@ module "fin-PostgresBackup" {
 }
 
 
-
+module "fin-Redis" {
+  count = var.k8s_crds ? 0 : 1
+  # Specify the location of the module, which contains the file main.tf.
+  source = "./modules/statefulset"
+  #
+  labels = {
+    "app" = var.app_name
+    "redis" = var.redis_db_label
+  }
+  namespace = local.namespace
+  replicas = 1
+  statefulset_name = local.statefulset_redis
+  update_strategy = {
+    type = "RollingUpdate"
+  }
+  #######
+  # Pod #
+  #######
+  pod = {
+    container = [{
+      name = "${local.statefulset_redis}-container"
+      /***
+      "-c": This is the first argument. It's typically used in conjunction with a shell command
+      (like /bin/sh or /bin/bash) to indicate that the following string should be interpreted as a
+      command string to be executed by the shell. The -c flag tells the shell to read commands from
+      the string argument that follows.
+      ***/
+      args = [<<-EOT
+        printf "Initializing postgres...\n"
+        /usr/local/bin/docker-entrypoint.sh postgres --config_file=/postgres/config/postgresql.conf
+        EOT
+      ]
+      command = ["/bin/sh", "-c"]
+      # env = {
+      #   PGDATA = var.postgres_data
+      #   PGPORT = var.postgres_port
+      # }
+      # env_field = [{
+      #   name = "POD_IP"
+      #   field_path = "status.podIP"
+      # }]
+      # env_from_secrets = [
+      #   "${local.statefulset_postgres_master}-secret"
+      # ]
+      image = var.redis_image_tag
+      image_pull_policy = "IfNotPresent"
+      # liveness_probe = [{
+      #   initial_delay_seconds = 60  # Delay before the first probe.
+      #   period_seconds = 10  # How often to perform the probe.
+      #   timeout_seconds = 3  # Timeout for the probe command.
+      #   failure_threshold = 3  # Number of consecutive failures before marking unready.
+      #   success_threshold = 1
+      #   exec = {
+      #     command = ["/bin/sh",
+      #       "-c",
+      #       "pg_isready --host=$(POD_IP) --username=$(POSTGRES_USER)"
+      #     ]
+      #   }
+      # }]
+      # readiness_probe = [{
+      #   initial_delay_seconds = 30
+      #   period_seconds = 5
+      #   timeout_seconds = 3
+      #   failure_threshold = 3
+      #   # success_threshold = 1
+      #   exec = {
+      #     # https://www.postgresql.org/docs/current/app-pg-isready.html
+      #     command = ["/bin/sh",
+      #       "-c",
+      #       "pg_isready --host=$(POD_IP) --username=$(POSTGRES_USER)"
+      #     ]
+      #   }
+      # }]
+      resources = {  # QoS - Guaranteed
+        limits_cpu = "250m"
+        limits_memory = "1Gi"
+      }
+      security_context = {
+        allow_privilege_escalation = false
+        privileged = false
+        read_only_root_filesystem = true
+      }
+      volume_mounts = [{
+        name = "wsf"
+        mount_path = "/wsf_data_dir"
+        read_only = false
+      }, {
+        name = "wsf"
+        /***
+        For security reasons, you want to prevent processes running in a container from writing to the
+        container's filesystem. If you make the container's filesystem read-only, you will need to
+        mount a volume in every directory the app writes information; e.g., logs.
+        ***/
+        mount_path = "/var/run/postgresql"  # The path where Postgres stores its data.
+        read_only = false
+      }, {
+        name = "config-volume"
+        mount_path = "/postgres/config"
+        read_only = true
+      }, {
+        name = "writable-initdb-volume"
+        mount_path = "docker-entrypoint-initdb.d"
+        read_only = false
+      }]
+    }]
+  }
+  #############
+  # Resources #
+  #############
+  service = {
+    name = local.svc_redis
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "redis" = var.redis_db_label
+    }
+    ports = [{
+      name = "redis"
+      service_port = 6379
+      target_port = 6379
+      protocol = "TCP"
+    }]
+    type = "ClusterIP"
+  }
+}
 
     /***
     In Terraform, both << and <<- are used to define heredoc strings, which are multi-line string
