@@ -45,18 +45,32 @@ variable cluster_domain_suffix {
 /***
 The limitations of the kubernetes_manifest resource
 ---------------------------------------------------
-If you want to create arbitrary Kubernetes resources in a cluster using Terraform, particularly
-CRDs (Custom Resource Definitions), you can use the kubernetes_manifest resource from the
-Kubernetes provider, but with these limitations:
-(1) This resource requires API access during the planning time. This means the cluster has to be
-    accessible at plan time and thus cannot be created in the same apply operation. That is, it
-    is required to use two (2) separate Terraform apply steps: (1) Provision the cluster;
-    (2) Create the resource.
-(2) Any CRD (Custom Resource Definition) must already exist in the cluster during the planning
-    phase. That is, it is required to use two (2) separate Terraform apply steps: (1) Install the
-    CRDs; (2) Install the resources that are using the CRDs.
+If you want to create arbitrary Kubernetes resources in a cluster using Terraform, particularly CRDs (Custom Resource Definitions),
+you can use the kubernetes_manifest resource from the Kubernetes provider, but with these limitations:
+(1) This resource requires API access during the planning time. This means the cluster has to be accessible at plan time and thus
+    cannot be created in the same apply operation. That is, it is required to use two (2) separate Terraform apply steps:
+    (1) Provision the cluster; (2) Create the resource.
+(2) Any CRD (Custom Resource Definition) must already exist in the cluster during the planning phase. That is, it is required to
+    use two (2) separate Terraform apply steps: (1) Install the CRDs; (2) Install the resources that are using the CRDs.
 This are Terraform limitations, not specific to Kubernetes.
 See https://github.com/hashicorp/terraform-provider-kubernetes/issues/1782.
+
+See the code in iac.sh
+How the 'count = var.reverse_proxy && !var.k8s_crds ? 1 : 0' expression fits the two-step Bash script.
+Here is how the module count logic lines up across every scenario:
+* Step 1 (reverse_proxy = true, k8s_crds = true):
+  * var.reverse_proxy && !var.k8s_crds evaluates to false (count = 0).
+  * Terraform skips all Traefik custom resource modules, allowing the Traefik and cert-manager Helm charts to install cleanly
+    and register all CRDs in K8s without validation errors.
+* Step 2 (reverse_proxy = true, k8s_crds = false):
+  * var.reverse_proxy && !var.k8s_crds evaluates to true (count = 1).
+  * With the CRDs now registered in the cluster, Terraform plans and applies all Traefik custom resource modules cleanly.
+* Gateway Disabled (reverse_proxy = false, k8s_crds = false):
+  * var.reverse_proxy && !var.k8s_crds evaluates to false (count = 0).
+  * All Traefik CRD modules stay disabled regardless of k8s_crds.
+* Teardown (destroy via last-deploy.tfvars with reverse_proxy = true, k8s_crds = false):
+  * count evaluates to 1, so Terraform destroys all Traefik custom resource modules cleanly before uninstalling the Helm charts
+    and running the kubectl delete crd cleanup.
 ***/
 variable k8s_crds {  # CustomResourceDefinitions
   type = bool
@@ -273,4 +287,17 @@ variable postgres_script_path {
 variable postgres_sql_path {
   default = "./utilities/postgres/sql"
   type = string
+}
+
+#########
+# Redis #
+#########
+variable redis_image_tag {
+  type = string
+  default = "redis:7-alpine"
+}
+
+variable redis_db_label {
+  type = string
+  default = "redis"
 }
