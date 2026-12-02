@@ -206,7 +206,7 @@ variable traefik_le_email {
 variable busybox {
   # A multi-architecture manifest tag. When K8s pulls it, the container runtime automatically downloads the exact binary that
   # matches the underlying node's CPU.
-  default = "busybox:musl"
+  default = "docker.io/library/busybox:musl"
   type = string
 }
 
@@ -217,7 +217,7 @@ variable busybox {
 variable postgres_image_tag {  # https://www.postgresql.org/docs/release/
   description = "PostgreSQL Docker images (https://hub.docker.com/_/postgres)."
   type = string
-  default = "postgres:18.7-trixie"
+  default = "docker.io/library/postgres:18.7-trixie"
 }
 
 variable postgres_db_label {
@@ -265,7 +265,7 @@ variable postgres_replication_password {
 # https://hub.docker.com/_/postgres#pgdata
 variable postgres_data {
   description = "PGDATA: It defines another location for the database files."
-  default = "/wsf_data_dir/data/pgdata"
+  default = "/postgres-data"
   type = string
 }
 
@@ -294,7 +294,7 @@ variable postgres_sql_path {
 #########
 variable redis_image_tag {
   type = string
-  default = "redis:7-alpine"
+  default = "docker.io/library/redis:7-alpine"
 }
 
 variable redis_db_label {
