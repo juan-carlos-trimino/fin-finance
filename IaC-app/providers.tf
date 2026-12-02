@@ -1,43 +1,43 @@
 terraform {
   # Terraform version.
-  required_version = ">= 1.7.2"
+  required_version = ">= 1.10.4"
   required_providers {
     oci = {
       source = "oracle/oci"
-      version = ">= 5.0.0"
+      version = ">= 9.15.0"
     }
     #
     kubernetes = {
       source = "hashicorp/kubernetes"
-      version = ">= 2.8.0"
+      version = ">= 3.5.0"
     }
     #
     null = {
       source = "hashicorp/null"
-      version = ">= 3.1.1"
+      version = ">= 3.3.2"
     }
     #
     random = {
       source = "hashicorp/random"
-      version = ">= 3.4.3"
+      version = ">= 3.9.0"
     }
     #
     helm = {
       source = "hashicorp/helm"
-      version = ">= 2.17.0"
+      version = ">= 3.3.0"
     }
     #
     digitalocean = {
       # Using an environment variable to set the DIGITALOCEAN_TOKEN.
       source = "digitalocean/digitalocean"
-      version = "~> 2.0"
+      version = "~> 2.109.0"
     }
   }
 }
 
 # Load and connect to Helm.
 provider "helm" {
-  kubernetes {
+  kubernetes = {
     # Wrap the path in quotation marks and use the pathexpand function if using the tilde (~) shortcut.
     config_path = pathexpand("~/.kube/k8s-config")
   }
