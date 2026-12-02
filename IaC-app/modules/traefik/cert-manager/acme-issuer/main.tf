@@ -37,7 +37,7 @@ variable traefik_dns_api_token {
   type = string
 }
 
-resource "kubernetes_secret" "secret" {
+resource "kubernetes_secret_v1" "secret" {
   metadata {
     name = "${var.issuer_name}-api-token-secret"
     namespace = var.namespace
@@ -84,7 +84,7 @@ resource "kubernetes_manifest" "acme-issuer" {
             dns01 = {
               digitalocean = {
                 tokenSecretRef = {
-                  name = kubernetes_secret.secret.metadata[0].name
+                  name = kubernetes_secret_v1.secret.metadata[0].name
                   key = "access-token"
                 }
               }

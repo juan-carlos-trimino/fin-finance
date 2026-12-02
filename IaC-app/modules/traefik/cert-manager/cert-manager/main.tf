@@ -42,8 +42,8 @@ resource "helm_release" "cert_manager" {
   create_namespace = false
   # To automatically install and manage the CRDs as part of your Helm release, you must add the
   # --set installCRDs=true flag to your Helm installation command.
-  set {
+  set = [{
     name = "crds.enabled"
     value = true
-  }
+  }]
 }

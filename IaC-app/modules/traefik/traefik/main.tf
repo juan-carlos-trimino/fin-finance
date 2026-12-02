@@ -66,7 +66,7 @@ variable timeout {
 # }
 
 # See 'env:' in ./modules/traefik/traefik/util/values.yaml.
-resource "kubernetes_secret" "secret" {
+resource "kubernetes_secret_v1" "secret" {
   metadata {
     name = "${var.service_name}-provider-secret"
     namespace = var.namespace
@@ -89,7 +89,7 @@ resource "kubernetes_secret" "secret" {
 # Using the least-privilege approach with the namespace-scoped RoleBindings. In general, this is a
 # preferred approach if a cluster's namespaces do not change dynamically and if Traefik is not
 # required to watch all cluster namespaces.
-resource "kubernetes_service_account" "service_account" {
+resource "kubernetes_service_account_v1" "service_account" {
   metadata {
     name = "${var.service_name}-service-account"
     namespace = var.namespace
@@ -104,7 +104,7 @@ resource "kubernetes_service_account" "service_account" {
   }
   #
   secret {
-    name = kubernetes_secret.secret.metadata[0].name
+    name = kubernetes_secret_v1.secret.metadata[0].name
   }
 }
 
@@ -113,7 +113,7 @@ resource "kubernetes_service_account" "service_account" {
 # RoleBinding is a namespaced resource; ClusterRole/ClusterRoleBinding is a cluster-level resource.
 # A Role resource defines what actions can be taken on which resources; i.e., which types of HTTP
 # requests can be performed on which RESTful resources.
-resource "kubernetes_role" "role" {
+resource "kubernetes_role_v1" "role" {
   metadata {
     name = "${var.service_name}-role"
     namespace = var.namespace
@@ -178,7 +178,7 @@ resource "kubernetes_role" "role" {
 }
 
 # Bind the role to the service account.
-resource "kubernetes_role_binding" "role_binding" {
+resource "kubernetes_role_binding_v1" "role_binding" {
   metadata {
     name = "${var.service_name}-role-binding"
     namespace = var.namespace
@@ -191,14 +191,14 @@ resource "kubernetes_role_binding" "role_binding" {
     api_group = "rbac.authorization.k8s.io"
     kind = "Role"
     # This RoleBinding references the Role specified below...
-    name = kubernetes_role.role.metadata[0].name
+    name = kubernetes_role_v1.role.metadata[0].name
   }
   # ... and binds it to the specified ServiceAccount in the specified namespace.
   subject {
     # The default permissions for a ServiceAccount don't allow it to list or modify any resources.
     kind = "ServiceAccount"
-    name = kubernetes_service_account.service_account.metadata[0].name
-    namespace = kubernetes_service_account.service_account.metadata[0].namespace
+    name = kubernetes_service_account_v1.service_account.metadata[0].name
+    namespace = kubernetes_service_account_v1.service_account.metadata[0].namespace
   }
 }
 

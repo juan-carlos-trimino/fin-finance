@@ -897,7 +897,7 @@ resource "kubernetes_job_v1" "immediate_job" {
       have no way of knowing what happens with your secret data.
     To be safe, always use secret volumes for exposing Secrets.
 ***/
-resource "kubernetes_secret" "secrets" {
+resource "kubernetes_secret_v1" "secrets" {
   count = length(var.secrets)
   metadata {
     name = var.secrets[count.index].name
@@ -922,7 +922,7 @@ API server. A default ServiceAccount is automatically created for each namespace
 associated with exactly one ServiceAccount, but multiple pods can use the same ServiceAccount. A
 pod can only use a ServiceAccount from the same namespace.
 ***/
-resource "kubernetes_service_account" "service_account" {
+resource "kubernetes_service_account_v1" "service_account" {
   count = var.service_account == null ? 0 : 1
   metadata {
     name = var.service_account.name
@@ -947,7 +947,7 @@ resource "kubernetes_service_account" "service_account" {
   }
 }
 
-resource "kubernetes_role" "role" {
+resource "kubernetes_role_v1" "role" {
   count = var.role == null ? 0 : 1
   metadata {
     name = var.role.name
@@ -968,7 +968,7 @@ resource "kubernetes_role" "role" {
 }
 
 # Bind the role to the service account.
-resource "kubernetes_role_binding" "role_binding" {
+resource "kubernetes_role_binding_v1" "role_binding" {
   count = var.role_binding == null ? 0 : 1
   metadata {
     name = var.role_binding.name
@@ -1001,7 +1001,7 @@ resource "kubernetes_role_binding" "role_binding" {
 The contents of the ConfigMap are passed to containers as either environment variables or as files
 in a volume.
 ***/
-resource "kubernetes_config_map" "config" {
+resource "kubernetes_config_map_v1" "config" {
   count = length(var.config_map)
   metadata {
     name = var.config_map[count.index].name
@@ -1013,7 +1013,7 @@ resource "kubernetes_config_map" "config" {
   immutable = var.config_map[count.index].immutable
 }
 
-resource "kubernetes_stateful_set" "stateful_set" {
+resource "kubernetes_stateful_set_v1" "stateful_set" {
   metadata {
     name = var.statefulset_name
     namespace = var.namespace
@@ -1650,7 +1650,7 @@ resource "kubernetes_stateful_set" "stateful_set" {
 A headless service is a K8s service that does not have a cluster IP address. Instead, it provides
 DNS records for the pods in the stateful set.
 ***/
-resource "kubernetes_service" "headless_service" {
+resource "kubernetes_service_v1" "headless_service" {
   metadata {
     name = var.service.name
     namespace = var.service.namespace

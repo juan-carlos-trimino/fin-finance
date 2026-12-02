@@ -40,7 +40,7 @@ variable traefik_dashboard_password {
   sensitive = true
 }
 
-resource "kubernetes_secret" "secret" {
+resource "kubernetes_secret_v1" "secret" {
   metadata {
     name = "${var.service_name}-secret"
     namespace = var.namespace
@@ -77,7 +77,7 @@ resource "kubernetes_manifest" "middleware" {
         removeHeader = true
         # The users option is an array of authorized users. Each user will be declared using the
         # username:encoded-password format.
-        secret = kubernetes_secret.secret.metadata[0].name
+        secret = kubernetes_secret_v1.secret.metadata[0].name
       }
     }
   }

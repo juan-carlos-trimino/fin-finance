@@ -463,7 +463,7 @@ variable persistent_volume_claims {
 The contents of the ConfigMap are passed to containers as either environment variables or as files
 in a volume.
 ***/
-resource "kubernetes_config_map" "config" {
+resource "kubernetes_config_map_v1" "config" {
   count = length(var.config_map)
   metadata {
     name = var.config_map[count.index].name
@@ -492,7 +492,7 @@ resource "kubernetes_config_map" "config" {
       have no way of knowing what happens with your secret data.
     To be safe, always use secret volumes for exposing Secrets.
 ***/
-resource "kubernetes_secret" "secrets" {
+resource "kubernetes_secret_v1" "secrets" {
   count = length(var.env_from_secrets)
   metadata {
     name = var.env_from_secrets[count.index].name
@@ -515,7 +515,7 @@ resource "kubernetes_secret" "secrets" {
 PersistentVolumeClaims can only be created in a specific namespace; they can then only be used by
 pods in the same namespace.
 ***/
-resource "kubernetes_persistent_volume_claim" "pvc" {
+resource "kubernetes_persistent_volume_claim_v1" "pvc" {
   count = length(var.persistent_volume_claims)
   metadata {
     name = var.persistent_volume_claims[count.index].name

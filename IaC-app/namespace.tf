@@ -5,7 +5,7 @@
 # $ kubectl delete all --all -n <namespace>
 # Execute the following command to delete the namespace:
 # $ kubectl delete namespace <namespace>
-resource "kubernetes_namespace" "ns" {
+resource "kubernetes_namespace_v1" "ns" {
   metadata {
     name = var.app_name
     labels = {

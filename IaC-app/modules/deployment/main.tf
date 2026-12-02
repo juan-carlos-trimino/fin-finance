@@ -6,9 +6,16 @@ Define input variables to the module.
 ***/
 variable app_version {
   type = string
+  default = null
+  validation {
+    # If build_image is true, app_version must be non-null and not blank.
+    condition = !var.build_image || (var.app_version != null ? trimspace(var.app_version) != "" : false)
+    error_message = "app_version must be provided and non-empty when build_image is true."
+  }
 }
 variable build_image {
   type = bool
+  default = false
 }
 variable config_map {
   default = []
@@ -686,7 +693,7 @@ resource "null_resource" "docker_push" {
       have no way of knowing what happens with your secret data.
     To be safe, always use secret volumes for exposing Secrets.
 ***/
-resource "kubernetes_secret" "secrets" {
+resource "kubernetes_secret_v1" "secrets" {
   count = length(var.secrets)
   metadata {
     name = var.secrets[count.index].name
@@ -708,7 +715,7 @@ API server. A default ServiceAccount is automatically created for each namespace
 associated with exactly one ServiceAccount, but multiple pods can use the same ServiceAccount. A
 pod can only use a ServiceAccount from the same namespace.
 ***/
-resource "kubernetes_service_account" "service_account" {
+resource "kubernetes_service_account_v1" "service_account" {
   count = var.service_account == null ? 0 : 1
   metadata {
     name = var.service_account.name
@@ -740,7 +747,7 @@ RoleBinding is a namespaced resource; ClusterRole/ClusterRoleBinding is a cluste
 A Role resource defines what actions can be taken on which resources; i.e., which types of HTTP
 requests can be performed on which RESTful resources.
 ***/
-resource "kubernetes_role" "role" {
+resource "kubernetes_role_v1" "role" {
   count = var.role == null ? 0 : 1
   metadata {
     name = var.role.name
@@ -761,7 +768,7 @@ resource "kubernetes_role" "role" {
 }
 
 # Bind the role to the service account.
-resource "kubernetes_role_binding" "role_binding" {
+resource "kubernetes_role_binding_v1" "role_binding" {
   count = var.role_binding == null ? 0 : 1
   metadata {
     name = var.role_binding.name
@@ -794,7 +801,7 @@ resource "kubernetes_role_binding" "role_binding" {
 PersistentVolumeClaims can only be created in a specific namespace; they can then only be used by
 pods in the same namespace.
 ***/
-resource "kubernetes_persistent_volume_claim" "pvc" {
+resource "kubernetes_persistent_volume_claim_v1" "pvc" {
   count = length(var.persistent_volume_claims)
   metadata {
     name = var.persistent_volume_claims[count.index].name
@@ -822,7 +829,7 @@ resource "kubernetes_persistent_volume_claim" "pvc" {
 The contents of the ConfigMap are passed to containers as either environment variables or as files
 in a volume.
 ***/
-resource "kubernetes_config_map" "config" {
+resource "kubernetes_config_map_v1" "config" {
   count = length(var.config_map)
   metadata {
     name = var.config_map[count.index].name
@@ -850,7 +857,7 @@ resource "random_string" "unique_string" {
 }
 
 # Deployment -> Stateless.
-resource "kubernetes_deployment" "stateless" {
+resource "kubernetes_deployment_v1" "stateless" {
   depends_on = [
     null_resource.docker_push
   ]
@@ -950,8 +957,15 @@ resource "kubernetes_deployment" "stateless" {
           }
         }
         termination_grace_period_seconds = var.pod.termination_grace_period_seconds
-        image_pull_secrets {
-          name = kubernetes_secret.secrets[0].metadata[0].name  # registry-credentials
+        /***
+        Because the registry secret explicitly uses type = "kubernetes.io/dockerconfigjson" (matching the official K8s Docker
+        config Secret specification), filter on s.type.
+        ***/
+        dynamic "image_pull_secrets" {
+          for_each = [for s in kubernetes_secret_v1.secrets : s if s.type == "kubernetes.io/dockerconfigjson"]
+          content {
+            name = image_pull_secrets.value.metadata[0].name
+          }
         }
         service_account_name = var.service_account == null ? "default" : var.service_account.name
         /***
@@ -1149,7 +1163,7 @@ resource "kubernetes_deployment" "stateless" {
                 }
               }
             }
-            image = local.image_tag  #jct
+            image = local.image_tag
             image_pull_policy = it.value.image_pull_policy
             /***
             Security settings that you specify for a container apply only to the individual
@@ -1465,7 +1479,7 @@ resource "kubernetes_deployment" "stateless" {
 Declare a K8s service to create a DNS record to make the microservice accessible within the
 cluster.
 ***/
-resource "kubernetes_service" "service" {
+resource "kubernetes_service_v1" "service" {
   metadata {
     name = var.service.name
     namespace = var.service.namespace
