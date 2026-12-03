@@ -234,9 +234,13 @@ variable postgres_db_label {
 }
 
 variable postgres_port {
-  description = "PGPORT behaves the same as the port connection parameter."
+  description = "POSTGRES_PASSWORD behaves the same as the port connection parameter."
   type = number
   default = 5432
+  validation {
+    condition = var.postgres_port > 0 && var.postgres_port < 65536
+    error_message = "postgres_port must be a valid TCP port between 1 and 65535."
+  }
 }
 
 # https://hub.docker.com/_/postgres#postgres_db
