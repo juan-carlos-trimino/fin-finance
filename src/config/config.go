@@ -9,7 +9,7 @@ import (
 )
 
 func GetServer() string {
-  if ev, exists := os.LookupEnv("SERVER"); exists {
+  if ev, exists := os.LookupEnv("APP_HOST"); exists {
     return ev
   }
   return "localhost"  //Default value.
@@ -73,6 +73,13 @@ func GetK8s(correlationId string) bool {
     }
   }
   return false
+}
+
+func GetPostgresHost(correlationId string) string {
+  if GetK8s(correlationId) {
+    return "fin-postgres-master-headless"
+  }
+  return "localhost"
 }
 
 func GetServerShutdownTimeout(correlationId string) time.Duration {
