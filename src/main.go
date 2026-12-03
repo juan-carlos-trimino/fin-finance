@@ -61,24 +61,16 @@ const (
   dataDirName string = "wsf_data_dir"
   falseCorrelationId = "-1"
 //////////////////////////
-////////////////////////////
-////////////////////////////
-//////////////////////////
   //https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING
-  host = "localhost"
-  port = 5432
-  default_user = "postgres"
-  default_password = "postgres"
-  default_dbname = "postgres"
+
   admin_user = "admin_user"
   admin_password = "12345"
   admin_dbname = "finances"
   sslmode = "disable"  //Or "require", "prefer", etc., depending on your setup.
   connect_timeout = 4  //Maximum time to wait while connecting, in seconds.
   pathToScripts = "../IaC-app/utilities/postgres/sql/baseline/admin/"
-//////////////////////////
-////////////////////////////
-////////////////////////////
+  pathToScriptsK8s = "/postgres-utilities/postgres/sql/baseline/admin/"
+
 //////////////////////////
 )
 
@@ -211,9 +203,9 @@ func main() {
     logger.LogInfo("The current user is not running as root.", falseCorrelationId)
   }
   //Connection pool.
-  connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s", host, port,
-    admin_user, admin_password, admin_dbname, connect_timeout, sslmode)
-  // logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), falseCorrelationId)
+  connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s",
+    config.GetPostgresHost(falseCorrelationId), config.GetPostgresPort(), admin_user, admin_password, admin_dbname, connect_timeout, sslmode)
+  logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), falseCorrelationId)
   dbInstance := bank.InitializeBsPool(context.Background(), connString, falseCorrelationId)
   if dbInstance == nil {
     panic("Call to InitializeBsPool failed.")
@@ -221,9 +213,18 @@ func main() {
   defer dbInstance.Close()
   dbInstance.VerifyConnection(context.Background(), falseCorrelationId)
   //Database.
-  if !config.GetK8s(falseCorrelationId) {  //If we are not using K8s, set up the database.
-    if ok := bank.ExecuteSqlScripts(pathToScripts, host, default_user, default_password, default_dbname, admin_user,
-       admin_password, admin_dbname, sslmode, port, connect_timeout, falseCorrelationId); !ok {
+  if config.GetK8s(falseCorrelationId) {  //If using K8s.
+    ok := bank.ExecuteSqlScripts(pathToScriptsK8s, config.GetPostgresHost(falseCorrelationId), config.GetPostgresDefaultUser(),
+          config.GetPostgresDefaultPassword(), config.GetPostgresDefaultDb(), admin_user, admin_password, admin_dbname,
+          sslmode, config.GetPostgresPort(), connect_timeout, falseCorrelationId)
+    if !ok {
+      panic("Call to ExecuteSqlScripts failed.")
+    }
+  } else {  //If using the terminal.
+    ok := bank.ExecuteSqlScripts(pathToScripts, config.GetPostgresHost(falseCorrelationId), config.GetPostgresDefaultUser(),
+          config.GetPostgresDefaultPassword(), config.GetPostgresDefaultDb(), admin_user, admin_password, admin_dbname, sslmode,
+          config.GetPostgresPort(), connect_timeout, falseCorrelationId)
+    if !ok {
       panic("Call to ExecuteSqlScripts failed.")
     }
   }
@@ -233,7 +234,7 @@ func main() {
   ***/
   renderer.InitTemplates(GlobalTemplateFS)
   if config.GetK8s(falseCorrelationId) {
-    redis_addr = "redis-service:6379"
+    redis_addr = "fin-redis:6379"  //See locals.svc_redis in IaC-app/main.tf.
   } else {
     redis_addr = "localhost:6379"
   }
