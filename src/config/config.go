@@ -82,6 +82,35 @@ func GetPostgresHost(correlationId string) string {
   return "localhost"
 }
 
+func GetPostgresPort() int {
+  if ev, exists := os.LookupEnv("PGPORT"); exists {
+    v, _ := strconv.Atoi(ev)
+    return v
+  }
+  return 5432
+}
+
+func GetPostgresDefaultDb() string {
+  if ev, exists := os.LookupEnv("POSTGRES_DB"); exists {
+    return ev
+  }
+  return "postgres"  //Default value.
+}
+
+func GetPostgresDefaultUser() string {
+  if ev, exists := os.LookupEnv("POSTGRES_USER"); exists {
+    return ev
+  }
+  return "postgres"  //Default value.
+}
+
+func GetPostgresDefaultPassword() string {
+  if ev, exists := os.LookupEnv("POSTGRES_PASSWORD"); exists {
+    return ev
+  }
+  return "postgres"  //Default value.
+}
+
 func GetServerShutdownTimeout(correlationId string) time.Duration {
   //Enforce a timeout during the Shutdown call.
   if ev, exists := os.LookupEnv("SERVER_SHUTDOWN_TIMEOUT"); exists {
