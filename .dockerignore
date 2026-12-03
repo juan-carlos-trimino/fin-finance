@@ -99,3 +99,8 @@ src/webfinances/*
 !src/webfinances/WfFinSiAccuratePages.go
 !src/webfinances/WfFinSiBankersPages.go
 !src/webfinances/WfFinSiOrdinaryPages.go
+#
+!IaC-app/
+IaC-app/*
+!IaC-app/utilities/
+!IaC-app/utilities/**
