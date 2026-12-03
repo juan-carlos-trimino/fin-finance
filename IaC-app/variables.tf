@@ -13,6 +13,14 @@ variable app_version {
   default = "1.0.0"
 }
 
+# Configure the Go server's host/bind address to 0.0.0.0 (or an empty string "" so Go listens on :8080 across all
+# network interfaces).
+variable app_host {
+  type = string
+  description = "The application server."
+  default = ""
+}
+
 variable empty_dir {
   type = bool
   description = "Deployment type: empty-dir."
