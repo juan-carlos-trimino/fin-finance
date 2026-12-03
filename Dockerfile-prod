@@ -8,6 +8,26 @@ ARG BUILDPLATFORM
 ARG TARGETOS
 ARG TARGETARCH
 
+# Cross-install target-arch runtime packages into /rootfs natively on $BUILDPLATFORM
+# (avoids QEMU/binfmt exec format errors when cross-building for arm64/amd64).
+# * alpine-keys provides arch-specific repo signing keys under /usr/share/apk/keys/${ALPINE_ARCH}.
+# * --no-scripts skips post-install triggers on foreign binaries, so we manually symlink psql
+#   into /usr/bin/psql using a wildcard path that remains valid across PostgreSQL upgrades.
+RUN apk add --no-cache alpine-keys && \
+    case "${TARGETARCH}" in \
+      amd64) ALPINE_ARCH="x86_64" ;; \
+      arm64) ALPINE_ARCH="aarch64" ;; \
+      *) ALPINE_ARCH="${TARGETARCH}" ;; \
+    esac && \
+    mkdir -p /rootfs && \
+    apk --root /rootfs --initdb --no-cache --arch "${ALPINE_ARCH}" \
+        --repositories-file /etc/apk/repositories \
+        --keys-dir "/usr/share/apk/keys/${ALPINE_ARCH}" \
+        add --no-scripts alpine-baselayout busybox postgresql-client ca-certificates tzdata && \
+    PSQL_BIN=$(cd /rootfs && ls usr/libexec/postgresql*/psql | head -n 1) && \
+    ln -sf "/${PSQL_BIN}" /rootfs/usr/bin/psql && \
+    ls -la /rootfs/usr/bin/psql
+
 # Create a working directory in the image.
 WORKDIR /goapp/
 
@@ -23,66 +43,57 @@ COPY ./src/mathutil ./mathutil/
 COPY ./src/renderer ./renderer/
 COPY ./src/security ./security/
 COPY ./src/webfinances ./webfinances/
+COPY ./IaC-app/utilities ./postgres-utilities/
 
 # Download necessary Go modules; https://go.dev/ref/mod#go-mod-download
 RUN go mod download
 
-# The error "Current requires cgo or $USER set in environment" when building a Go application in a
-# Dockerfile with CGO_ENABLED=0 arises because the Go runtime, in certain scenarios, needs either
-# cgo enabled or the $USER environment variable set to determine the current user. When CGO_ENABLED
-# is set to 0, cgo is disabled, and if $USER is not explicitly set, the runtime cannot determine
-# the user, leading to the error.
+# The error "user: Current requires cgo or $USER set in environment" when running a Go application built with CGO_ENABLED=0
+# arises because the os/user package needs either cgo enabled (to query /etc/passwd) or the $USER and $HOME environment
+# variables set to determine the current user. When CGO_ENABLED=0, cgo is disabled, and if $USER is not explicitly set
+# in the container, user.Current() fails at runtime.
 #
-# To resolve this issue, you can set the $USER environment variable in your Dockerfile.
-# FROM golang:latest AS builder
-# ...
-# FROM scratch
-# ...
-# USER nobody
-# ...
-# In this Dockerfile, the USER nobody instruction sets the user for the final image, which
-# implicitly sets the $USER environment variable. This satisfies the requirement of the Go runtime
-# when CGO_ENABLED=0.
-#
-# Alternatively, you can set the $USER variable directly using ENV.
-# FROM golang:latest AS builder
-# ...
-# FROM scratch
-# ...
-# ENV USER=root
-# ...
-# It's important to note that setting $USER might have implications for file permissions and user
-# context within the container. If you need specific user configurations, adjust the USER
-# instruction or ENV USER accordingly.
 # Build the binary; https://go.googlesource.com/sublime-build/+/HEAD/docs/configuration.md
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -a -ldflags="-s -w" \
-    -o ./godir/webserver -v main.go
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -a -ldflags="-s -w" -o ./godir/webserver -v main.go
 
 ###############
 # Final Stage #
 ###############
-# FROM --platform=$TARGETPLATFORM scratch
-FROM alpine:3.24
+FROM scratch
+
+# Copy the self-contained target-arch rootfs (includes /bin/sh, psql, shared libs, certs, tzdata)
+COPY --from=builder /rootfs/ /
 
 WORKDIR /goapp/
 
-# Same as env = {} in modules.
-ENV USER="wsf-user"
+# Even though it works without ENV PATH, keeping ENV PATH explicitly set is still slightly safer across all OCI runtimes.
+ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Copy the binary to the production image from the builder stage.
 COPY --from=builder /goapp/godir/ ./
 COPY --from=builder /goapp/webfinances/public/ ./webfinances/public/
+# ./webfinances/ is always relative to the current WORKDIR.
 COPY --from=builder /goapp/webfinances/templates/ ./webfinances/templates/
+# /postgres-utilities/ is always relative to the filesystem root (/).
+COPY --from=builder /goapp/postgres-utilities/ /postgres-utilities/
 
-# It can be overridden in K8s. While EXPOSE indicates which ports the container expects to use
-# internally, it doesn't automatically publish those ports to the host network. K8s, through its
-# service definition, controls which ports are actually exposed and how they are mapped to the
-# host.
+# It can be overridden in K8s. While EXPOSE indicates which ports the container expects to use internally, it doesn't automatically
+# publish those ports to the host network. K8s, through its service definition, controls which ports are actually exposed and how
+# they are mapped to the host.
 EXPOSE 8080/tcp 8443/tcp
 
+# Run as non-root numeric UID:GID 1100:1100 so the container does not require /etc/passwd in FROM scratch (matching the UID/GID
+# configured in Terraform). Because Docker's USER instruction only sets the process UID/GID and does not populate $USER, explicitly
+# set ENV USER so os/user.Current() succeeds at runtime.
+#
 # If omitted, the container runs as root.
 # It can be overridden in K8s using the securityContext field within the Pod's container definition.
 USER 1100:1100
+# When running a statically compiled Go binary (CGO_ENABLED=0) that calls os/user.Current(), Go cannot use cgo to query /etc/passwd
+# and falls back to reading the $USER environment variable. Because FROM scratch lacks a shell or /etc/passwd -- and Docker's USER
+# instruction does not automatically set $USER -- you must explicitly set ENV USER=<username> (alongside USER <uid>:<gid> if running
+# non-root) to prevent runtime panics or errors.
+ENV USER=nobody
 
 # Run the web service on container startup.
 ENTRYPOINT ["./webserver"]
