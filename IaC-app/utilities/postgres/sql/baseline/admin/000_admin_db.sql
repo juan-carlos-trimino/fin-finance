@@ -87,7 +87,8 @@ instead try to create the user unconditionally and safely intercept the duplicat
 DO $$  -- A DO block executes entirely on the PostgreSQL database server.
 BEGIN
   -- Since CREATE ROLE defaults to NOLOGIN, this role can't connect to the database, which is perfect for a group role.
-  CREATE ROLE admin_role WITH NOLOGIN NOINHERIT NOSUPERUSER CREATEROLE NOCREATEDB CONNECTION LIMIT 5;
+  -- CONNECTION LIMIT -1 (unlimited, bounded by PostgreSQL's global max_connections).
+  CREATE ROLE admin_role WITH NOLOGIN NOINHERIT NOSUPERUSER CREATEROLE NOCREATEDB CONNECTION LIMIT -1;
 EXCEPTION
   WHEN duplicate_object THEN
     RAISE NOTICE 'Role "admin_role" already exists, skipping...';
@@ -98,7 +99,7 @@ DROP ROLE IF EXISTS admin_user;
 -- Create individual users.
 DO $$  -- The anonymous block executes procedural logic directly on the server.
 BEGIN
-  CREATE ROLE admin_user WITH LOGIN INHERIT PASSWORD '12345' NOSUPERUSER NOCREATEROLE NOCREATEDB CONNECTION LIMIT 5 IN ROLE admin_role;
+  CREATE ROLE admin_user WITH LOGIN INHERIT PASSWORD '12345' NOSUPERUSER NOCREATEROLE NOCREATEDB CONNECTION LIMIT -1 IN ROLE admin_role;
 EXCEPTION
   WHEN duplicate_object THEN
     RAISE NOTICE 'Role "admin_user" already exists, skipping...';
