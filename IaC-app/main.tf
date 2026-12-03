@@ -1,5 +1,5 @@
 locals {
-  namespace = kubernetes_namespace.ns.metadata[0].name
+  namespace = kubernetes_namespace_v1.ns.metadata[0].name
   cr_login_server = "docker.io"
   ###########
   # Traefik #
@@ -10,9 +10,9 @@ locals {
   tls_options = "tlsoptions"
   # If var.k8s_crds=true, we are running Phase 1 (creating the CRDs).
   create_traefik_resources = var.reverse_proxy && !var.k8s_crds
-  create_app_persistent = var.persistent_disk && !var.k8s_crds ? 1 : 0
-  create_app_empty = var.empty_dir && !var.k8s_crds ? 1 : 0
-  create_postgres = var.db_postgres && !var.k8s_crds ? 1 : 0
+  create_app_persistent = var.persistent_disk && !var.k8s_crds
+  create_app_empty = var.empty_dir && !var.k8s_crds
+  create_postgres = var.db_postgres && !var.k8s_crds
   ##################
   # Ingress Routes #
   ##################
@@ -32,18 +32,20 @@ locals {
   # Name of Services #
   ####################
   deployment_finances = "fin-finances"
+  redis_deployment = "fin-redis"
   service_name_finances = "fin-finances"
   svc_gateway = "fin-gateway"
   svc_error_page = "fin-error-page"
   svc_traefik = "fin-traefik"
   svc_redis = "fin-redis"
+  svc_redis_statefulset = "fin-redis-headless"
+  svc_postgres_master = "fin-postgres-master-headless"
+  svc_postgres_replica = "fin-postgres-replica-headless"
   statefulset_postgres_master = "fin-postgres-master"
-  statefulset_redis = "fin-redis"
-  service_name_postgres_master = "fin-postgres-master-headless"
+  redis_statefulset = "fin-redis-statefulset"
   statefulset_postgres_replica = "fin-postgres-replica"
   job_postgres_sql = "fin-postgres-sql-job"
   job_postgres_pvc = "fin-postgres-consume-pvc-job"
-  service_name_postgres_replica = "fin-postgres-replica-headless"
   cronjob_postgres_backup = "fin-postgres-cronjob-backup"
   ############
   # Services #
@@ -235,6 +237,10 @@ deployed, but the issue is the same as with the single replica.
 ***/
 module "fin-finances-persistent" {
   count = local.create_app_persistent ? 1 : 0
+  depends_on = [
+    module.fin-PostgresMaster,
+    module.fin-Redis
+  ]
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/deployment"
   dir_path = ".."
@@ -375,6 +381,35 @@ module "fin-finances-persistent" {
         read_only = false
       }]
     }]
+
+
+    init_container = [{
+      name              = "wait-for-dependencies"
+      image             = var.busybox
+      image_pull_policy = "IfNotPresent"
+      command           = ["/bin/sh", "-c"]
+      args = [
+        <<-EOT
+        until nc -z ${local.svc_redis} 6379; do
+          echo "Waiting for Redis (${local.svc_redis}:6379)..."
+          sleep 2
+        done
+        until nc -z ${local.svc_postgres_master} 5432; do
+          echo "Waiting for Postgres (${local.svc_postgres_master}:5432)..."
+          sleep 2
+        done
+        echo "Redis and Postgres are ready!"
+        EOT
+      ]
+      security_context = {
+        allow_privilege_escalation = false
+        privileged                 = false
+        read_only_root_filesystem  = true
+        run_as_non_root            = true
+        run_as_user                = 1000
+      }
+    }]
+
     # See empty_dir.
     labels = {
       "app" = var.app_name
@@ -508,6 +543,10 @@ module "fin-finances-persistent" {
 
 module "fin-finances-empty" {  # Using emptyDir.
   count = local.create_app_empty ? 1 : 0
+  depends_on = [
+    module.fin-PostgresMaster,
+    module.fin-Redis
+  ]
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/deployment"
   dir_path = ".."
@@ -554,36 +593,41 @@ module "fin-finances-empty" {  # Using emptyDir.
       name = local.deployment_finances
       # Configure environment variables specific to the app.
       env = {
+        APP_NAME_VER = "${var.app_name} ${var.app_version}"
+        APP_HOST = var.app_host
+        HTTP_PORT = "8080"
+        PGPORT = tostring(var.postgres_port)
+        K8S = true
         PPROF = var.pprof
         PREVENT_PROBES_OUTPUT = false
-        K8S = true
-        HTTP_PORT = "8080"
         SVC_NAME = local.service_name_finances
-        APP_NAME_VER = "${var.app_name} ${var.app_version}"
         MAX_RETRIES = 3
       }
+      env_from_secrets = [
+        "postgres-secret"
+      ]
       # You should always define a liveness probe. Keep probes light.
       liveness_probe = [{
-        initial_delay_seconds = 7
-        period_seconds = 25
+        initial_delay_seconds = 5
+        period_seconds = 20
         timeout_seconds = 3
         # Don't bother implementing retry loops; K8s will retry the probe.
         failure_threshold = 3
         success_threshold = 1
-        # http_get = [{
-        #   path = "/liveness"
-        #   port = 8080
-        #   scheme = "HTTP"
-        # }]
+        http_get = [{
+          path = "/liveness"
+          port = 8080
+          scheme = "HTTP"
+        }]
         # tcp_socket = {
         #   port = 8080
         # }
-        exec = {
-          command = [
-            "/scripts/health/health-check.sh",
-            "localhost:8080/liveness",
-            "/wsf_data_dir/health-logs/probes.log"
-        ]}
+        # exec = {
+        #   command = [
+        #     "/scripts/health/health-check.sh",
+        #     "localhost:8080/liveness",
+        #     "/wsf_data_dir/health-logs/probes.log"
+        # ]}
       }]
       # You should always define a readiness probe, even if it's as simple as sending an HTTP
       # request to the base URL.
@@ -594,20 +638,20 @@ module "fin-finances-empty" {  # Using emptyDir.
         timeout_seconds = 3
         failure_threshold = 3
         success_threshold = 1
-        # http_get = [{
-        #   path = "/readiness"
-        #   port = 8080
-        #   scheme = "HTTP"
-        # }]
+        http_get = [{
+          path = "/readiness"
+          port = 8080
+          scheme = "HTTP"
+        }]
         # tcp_socket = {
         #   port = 8088
         # }
-        exec = {
-          command = [
-            "/scripts/health/health-check.sh",
-            "localhost:8080/readiness",
-            "/wsf_data_dir/health-logs/probes.log"
-        ]}
+        # exec = {
+        #   command = [
+        #     "/scripts/health/health-check.sh",
+        #     "localhost:8080/readiness",
+        #     "/wsf_data_dir/health-logs/probes.log"
+        # ]}
       }]
       # Limits and requests for CPU resources are measured in millicores. If the container needs
       # one full core to run, use the value '1000m.' If the container only needs 1/4 of a core,
@@ -656,6 +700,31 @@ module "fin-finances-empty" {  # Using emptyDir.
         mount_path = "/wsf_data_dir"
         read_only = false
       }]
+    }, {
+      name = "wait-for-dependencies"
+      image = var.busybox
+      image_pull_policy = "IfNotPresent"
+      command = ["/bin/sh", "-c"]
+      args = [
+        <<-EOT
+        until nc -z ${local.svc_redis} 6379; do
+          echo "Waiting for Redis (${local.svc_redis}:6379)..."
+          sleep 2
+        done
+        until nc -z ${local.svc_postgres_master} 5432; do
+          echo "Waiting for Postgres (${local.svc_postgres_master}:5432)..."
+          sleep 2
+        done
+        echo "Redis and Postgres are ready!"
+        EOT
+      ]
+      security_context = {
+        allow_privilege_escalation = false
+        privileged = false
+        read_only_root_filesystem = true
+        run_as_non_root = true
+        run_as_user = 1000
+      }
     }]
     labels = {
       "aff-finances" = "running"
@@ -726,8 +795,6 @@ module "fin-finances-empty" {  # Using emptyDir.
     }]
   }
   # https://kubernetes.io/docs/concepts/configuration/secret/
-  # If the order of Secrets changes, the Deployment must be changed accordingly. See
-  # spec.image_pull_secrets.
   secrets = [{
     name = "${local.deployment_finances}-registry-credentials"
     namespace = local.namespace
@@ -745,6 +812,20 @@ module "fin-finances-empty" {  # Using emptyDir.
       })
     }
     type = "kubernetes.io/dockerconfigjson"
+  }, {
+    name = "postgres-secret"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+    }
+    # Plain-text data.
+    data = {
+      POSTGRES_DB = var.postgres_db
+      POSTGRES_USER = var.postgres_user
+      POSTGRES_PASSWORD = var.postgres_password
+    }
+    type = "Opaque"
+    immutable = true
   }]
   service = {
     name = local.service_name_finances
@@ -790,21 +871,6 @@ module "fin-PostgresMaster" {
   update_strategy = {
     type = "RollingUpdate"
   }
-  volume_claim_templates = [{
-    name = "wsf"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-      "db" = var.postgres_db_label
-    }
-    volume_mode = "Filesystem"
-    # https://kubernetes.io/docs/concepts/storage/persistent-volumes/?ref=kodekloud.com#access-modes
-    access_modes = ["ReadWriteOnce"]
-    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
-    # for less than 50GB, the request is rounded up to 50GB.
-    storage = "50Gi"
-    storage_class_name = "oci-bv"
-  }]
   #######
   # Pod #
   #######
@@ -873,17 +939,21 @@ module "fin-PostgresMaster" {
         read_only_root_filesystem = true
       }
       volume_mounts = [{
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
+        name = "postgres"
+        mount_path = "/postgres-data"
+        # Use sub_path = "pgdata" on /postgres-data (because OCI Block Volumes formatted with ext4 have a lost+found folder at the
+        # root that also makes initdb complain about a non-empty directory).
+        sub_path = "pgdata"
         read_only = false
       }, {
-        name = "wsf"
-        /***
-        For security reasons, you want to prevent processes running in a container from writing to the
-        container's filesystem. If you make the container's filesystem read-only, you will need to
-        mount a volume in every directory the app writes information; e.g., logs.
-        ***/
-        mount_path = "/var/run/postgresql"  # The path where Postgres stores its data.
+        name = "postgres"
+        mount_path = "/postgres-archive"
+        sub_path = "archive"
+        read_only = false
+      }, {
+        # /var/run/postgresql doesn't need persistent storage: It only holds temporary Unix socket and PID files while Postgres is running.
+        name = "pg-run"
+        mount_path = "/run/postgresql"
         read_only = false
       }, {
         name = "config-volume"
@@ -891,7 +961,7 @@ module "fin-PostgresMaster" {
         read_only = true
       }, {
         name = "writable-initdb-volume"
-        mount_path = "docker-entrypoint-initdb.d"
+        mount_path = "/docker-entrypoint-initdb.d"
         read_only = false
       }]
     }]
@@ -903,18 +973,16 @@ module "fin-PostgresMaster" {
         if [[ ! -n "$STANDBY_MODE" ]];
         then
           printf "The environment variable STANDBY_MODE is unset or empty.\n"
-          printf "Set to \"on\" for primary server.\n"
-          printf "Set to \"off\" for secondary (backup) server.\n"
+          printf "Set to \"off\" for primary server.\n"
+          printf "Set to \"on\" for secondary (backup) server.\n"
           exit 1
         fi
-        # The variable holding the path to the directory is enclosed in double quotes to handle
-        # potential spaces or special characters in the path.
+        # The variable holding the path to the directory is enclosed in double quotes to handle potential spaces or special
+        # characters in the path.
         if [ ! -d "$PGDATA" ];
         then
           printf "Creating data directory...\n"
           mkdir -p "$PGDATA"
-          printf "Creating archive directory...\n"
-          mkdir -p /wsf_data_dir/data/archive
         fi
         #
         if [ "$STANDBY_MODE" == "on" ];
@@ -923,9 +991,9 @@ module "fin-PostgresMaster" {
           if [ -z "$(ls -A "$PGDATA")" ];
           then
             printf "Initializing from backup...\n"
-            # The PGPASSWORD environment variable in PostgreSQL allows the specification of a password
-            # for database connections without requiring interactive input. This variable can be set in
-            # the shell before executing PostgreSQL client applications like psql or pg_dump.
+            # The PGPASSWORD environment variable in PostgreSQL allows the specification of a password for database connections
+            # without requiring interactive input. This variable can be set in the shell before executing PostgreSQL client
+            # applications like psql or pg_dump.
             export PGPASSWORD=$REPLICATION_PASSWORD
             # https://www.postgresql.org/docs/current/app-pgbasebackup.html
             pg_basebackup -v -D $PGDATA -U replication -R -Xs -Fp
@@ -939,18 +1007,20 @@ module "fin-PostgresMaster" {
           fi
           cp /postgres/initdb/* /docker-entrypoint-initdb.d/
           printf "Adding credential...\n"
-          sed -i 's/#POSTGRES_USER/$(POSTGRES_USER)/g' /docker-entrypoint-initdb.d/create-replication-user.sh
-          sed -i 's/#POSTGRES_DB/$(POSTGRES_DB)/g' /docker-entrypoint-initdb.d/create-replication-user.sh
-          sed -i 's/#REPLICATION_PASSWORD/$(REPLICATION_PASSWORD)/g' /docker-entrypoint-initdb.d/create-replication-user.sh
+          sed -i "s/#POSTGRES_USER/$${POSTGRES_USER}/g" /docker-entrypoint-initdb.d/create-replication-user.sh
+          sed -i "s/#POSTGRES_DB/$${POSTGRES_DB}/g" /docker-entrypoint-initdb.d/create-replication-user.sh
+          sed -i "s/#REPLICATION_PASSWORD/$${REPLICATION_PASSWORD}/g" /docker-entrypoint-initdb.d/create-replication-user.sh
           printf "Changing permissions for emptyDir...\n"
-          chown -v -R 1999:1999 /docker-entrypoint-initdb.d && chmod -v -R 750 /docker-entrypoint-initdb.d
+          chown -v -R 999:999 /docker-entrypoint-initdb.d && chmod -v -R 750 /docker-entrypoint-initdb.d
           # cat /docker-entrypoint-initdb.d/create-replication-user.sh
         fi
-        printf "Changing permissions for /wsf_data_dir...\n"
-        chown -v -R 1999:1999 /wsf_data_dir && chmod -v -R 750 /wsf_data_dir
+        printf "Changing permissions for %s...\n" "$PGDATA"
+        chown -v -R 999:999 "$PGDATA" && chmod -v -R 750 "$PGDATA"
+        printf "Changing permissions for /postgres-archive"
+        chown -v -R 999:999 /postgres-archive && chmod -v -R 750 /postgres-archive
         EOT
       ]
-      command = ["/bin/sh"]
+      command = ["/bin/bash"]
       env = {
         PGDATA = var.postgres_data
         PGPORT = var.postgres_port
@@ -973,8 +1043,14 @@ module "fin-PostgresMaster" {
         read_only_root_filesystem = true
       }
       volume_mounts = [{
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
+        name = "postgres"
+        mount_path = "/postgres-data"
+        sub_path   = "pgdata"
+        read_only = false
+      }, {
+        name = "postgres"
+        mount_path = "/postgres-archive"
+        sub_path = "archive"
         read_only = false
       }, {
         name = "readonly-initdb-volume"
@@ -995,10 +1071,10 @@ module "fin-PostgresMaster" {
     # Ensure that the non-root user running the container has the necessary group permissions to
     # access files in mounted volumes.
     security_context = {
-      fs_group = 1999
+      fs_group = 999
       run_as_non_root = true
-      run_as_user = 1999
-      run_as_group = 1999
+      run_as_user = 999
+      run_as_group = 999
     }
     volume_config_map = [{
       name = "config-volume"
@@ -1021,11 +1097,28 @@ module "fin-PostgresMaster" {
     }]
     volume_empty_dir = [{
       name = "writable-initdb-volume"
+    }, {
+      name = "pg-run"
     }]
   }
   #############
   # Resources #
   #############
+  volume_claim_templates = [{
+    name = "postgres"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    volume_mode = "Filesystem"
+    # https://kubernetes.io/docs/concepts/storage/persistent-volumes/?ref=kodekloud.com#access-modes
+    access_modes = ["ReadWriteOnce"]
+    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
+    # for less than 50GB, the request is rounded up to 50GB.
+    storage = "50Gi"
+    storage_class_name = "oci-bv"
+  }]
   config_map = [{
     # Same as volume_config_map.config_map_name.
     name = "${local.statefulset_postgres_master}-conf-files"
@@ -1051,100 +1144,101 @@ module "fin-PostgresMaster" {
     }
     data = {
       "create-replication-user.sh" = "${file("${var.postgres_script_path}/create-replication-user.sh")}"
-      "banking-system.sh" = "${file("${var.postgres_script_path}/banking-system.sh")}"
+      #jct  "banking-system.sh" = "${file("${var.postgres_script_path}/banking-system.sh")}"
     }
-  }, {
+  }#, { jct
     # Same as volume.volume_config_map.config_map_name.name.
-    name = "${local.statefulset_postgres_master}-sql-files"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-      "db" = var.postgres_db_label
-    }
-    data = {
-      "banking-system.sql" = "${file("${var.postgres_sql_path}/baseline/banking-system.sql")}"
-    }
-  }]
-  job = {
-    name = local.job_postgres_sql
-    backoff_limit = 3
-    container = [{
-      name = "${local.job_postgres_sql}-container"
-      /***
-      The pg_isready utility in PostgreSQL is designed to check the connection status of a
-      PostgreSQL database server. It determines whether a server is accepting connections and
-      returns an exit status to indicate the result. This is particularly useful in scripting and
-      automation, especially when dealing with server startup or containerized environments where
-      you need to ensure the database is fully operational before other services attempt to
-      connect.
+    # name = "${local.statefulset_postgres_master}-sql-files"
+    # namespace = local.namespace
+    # labels = {
+    #   "app" = var.app_name
+    #   "db" = var.postgres_db_label
+    # }
+    # data = {
+    #   "banking-system.sql" = "${file("${var.postgres_sql_path}/baseline/banking-system.sql")}"
+    # }
+  # }
+  ]
+  # job = {
+  #   name = local.job_postgres_sql
+  #   backoff_limit = 3
+  #   container = [{
+  #     name = "${local.job_postgres_sql}-container"
+  #     /***
+  #     The pg_isready utility in PostgreSQL is designed to check the connection status of a
+  #     PostgreSQL database server. It determines whether a server is accepting connections and
+  #     returns an exit status to indicate the result. This is particularly useful in scripting and
+  #     automation, especially when dealing with server startup or containerized environments where
+  #     you need to ensure the database is fully operational before other services attempt to
+  #     connect.
 
-      pg_isready attempts to establish a connection to the specified PostgreSQL server, using
-      parameters like hostname, port, and username. It does not require a correct password or
-      database name to determine the server's status, though providing incorrect values will result
-      in a logged failed connection attempt on the server side.
+  #     pg_isready attempts to establish a connection to the specified PostgreSQL server, using
+  #     parameters like hostname, port, and username. It does not require a correct password or
+  #     database name to determine the server's status, though providing incorrect values will result
+  #     in a logged failed connection attempt on the server side.
 
-      If your database is running initialization scripts (e.g., in Docker's
-      /docker-entrypoint-initdb.d), pg_isready might report the server as ready even if these
-      scripts are still running and the database is not fully populated. Consider the implications
-      for your specific use case.
-      ***/
-      args = [
-        "./postgres/scripts/banking-system.sh ./postgres/sql/banking-system.sql"
-      ]
-      command = ["bash", "-c"]
-      image = var.postgres_image_tag
-      image_pull_policy = "IfNotPresent"
-      # https://www.postgresql.org/docs/current/libpq-envars.html
-      env = {
-        PGHOST = local.service_name_postgres_master
-        PGPORT = var.postgres_port
-      }
-      env_from_secrets = [
-        "${local.statefulset_postgres_master}-secret"
-      ]
-      security_context = {
-        allow_privilege_escalation = false
-        privileged = false
-        read_only_root_filesystem = true
-      }
-      volume_mounts = [{
-        name = "sql-volume"
-        mount_path = "/postgres/sql"
-        read_only = true
-      }, {
-        name = "script-volume"
-        mount_path = "/postgres/scripts"
-        read_only = true
-      }]
-    }]
-    labels = {
-      "app" = var.app_name
-      "db" = var.postgres_db_label
-    }
-    namespace = local.namespace
-    restart_policy = "OnFailure"
-    security_context = {
-      fs_group = 2999
-      run_as_non_root = true
-      run_as_user = 2999
-      run_as_group = 2999
-    }
-    volume_config_map = [{
-      name = "sql-volume"
-      config_map_name = "${local.statefulset_postgres_master}-sql-files"
-      default_mode = "0550"
-    }, {
-      name = "script-volume"
-      config_map_name = "${local.statefulset_postgres_master}-script-files"
-      default_mode = "0550"
-    }]
-    timeouts = {
-      # If the job takes too long, K8s ends the deployment and issues the error:
-      #   Error: job: finances/fin-postgres-sql-job is not in complete state
-      # To avoid the error, set the timeout accordingly.
-      create = "120s"
-    }
-  }
+  #     If your database is running initialization scripts (e.g., in Docker's
+  #     /docker-entrypoint-initdb.d), pg_isready might report the server as ready even if these
+  #     scripts are still running and the database is not fully populated. Consider the implications
+  #     for your specific use case.
+  #     ***/
+  #     args = [
+  #       "./postgres/scripts/banking-system.sh ./postgres/sql/banking-system.sql"
+  #     ]
+  #     command = ["bash", "-c"]
+  #     image = var.postgres_image_tag
+  #     image_pull_policy = "IfNotPresent"
+  #     # https://www.postgresql.org/docs/current/libpq-envars.html
+  #     env = {
+  #       PGHOST = local.svc_postgres_master
+  #       PGPORT = var.postgres_port
+  #     }
+  #     env_from_secrets = [
+  #       "${local.statefulset_postgres_master}-secret"
+  #     ]
+  #     security_context = {
+  #       allow_privilege_escalation = false
+  #       privileged = false
+  #       read_only_root_filesystem = true
+  #     }
+  #     volume_mounts = [{
+  #       name = "sql-volume"
+  #       mount_path = "/postgres/sql"
+  #       read_only = true
+  #     }, {
+  #       name = "script-volume"
+  #       mount_path = "/postgres/scripts"
+  #       read_only = true
+  #     }]
+  #   }]
+  #   labels = {
+  #     "app" = var.app_name
+  #     "db" = var.postgres_db_label
+  #   }
+  #   namespace = local.namespace
+  #   restart_policy = "OnFailure"
+  #   security_context = {
+  #     fs_group = 2999
+  #     run_as_non_root = true
+  #     run_as_user = 2999
+  #     run_as_group = 2999
+  #   }
+  #   volume_config_map = [{
+  #     name = "sql-volume"
+  #     config_map_name = "${local.statefulset_postgres_master}-sql-files"
+  #     default_mode = "0550"
+  #   }, {
+  #     name = "script-volume"
+  #     config_map_name = "${local.statefulset_postgres_master}-script-files"
+  #     default_mode = "0550"
+  #   }]
+  #   timeouts = {
+  #     # If the job takes too long, K8s ends the deployment and issues the error:
+  #     #   Error: job: finances/fin-postgres-sql-job is not in complete state
+  #     # To avoid the error, set the timeout accordingly.
+  #     create = "120s"
+  #   }
+  # }
   secrets = [{
     name = "${local.statefulset_postgres_master}-secret"
     namespace = local.namespace
@@ -1163,7 +1257,7 @@ module "fin-PostgresMaster" {
     immutable = true
   }]
   service = {
-    name = local.service_name_postgres_master
+    name = local.svc_postgres_master
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -1364,7 +1458,7 @@ module "fin-PostgresReplica" {
       command = ["/bin/sh"]
       env = {
         PGDATA = var.postgres_data
-        PGHOST = local.service_name_postgres_master
+        PGHOST = local.svc_postgres_master
         PGPORT = var.postgres_port
         # on - Secondary.
         # off - Primary.
@@ -1482,7 +1576,7 @@ module "fin-PostgresReplica" {
     immutable = true
   }]
   service = {
-    name = local.service_name_postgres_replica
+    name = local.svc_postgres_replica
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -1495,7 +1589,7 @@ module "fin-PostgresReplica" {
       protocol = "TCP"
     }]
     selector = {
-      "svc_selector_label" = "svc-${local.service_name_postgres_replica}"
+      "svc_selector_label" = "svc-${local.svc_postgres_replica}"
     }
     publish_not_ready_addresses = true
     type = "ClusterIP"
@@ -1544,7 +1638,7 @@ module "fin-PostgresBackup" {
       name = "${local.cronjob_postgres_backup}-container"
       command = ["./postgres/backup/postgres-backup.sh"]
       env = {
-        PGHOST = local.service_name_postgres_master
+        PGHOST = local.svc_postgres_master
       }
       env_from_secrets = [
         "${local.cronjob_postgres_backup}-secret"
@@ -1656,7 +1750,7 @@ module "fin-PostgresBackup" {
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
       env = {
-        PGHOST = local.service_name_postgres_master
+        PGHOST = local.svc_postgres_master
       }
       env_from_secrets = [
         "${local.cronjob_postgres_backup}-secret"
@@ -1719,9 +1813,119 @@ module "fin-PostgresBackup" {
   }]
 }
 
-
 module "fin-Redis" {
   count = var.k8s_crds ? 0 : 1
+  # Specify the location of the module, which contains the file main.tf.
+  source = "./modules/deployment"
+  dir_path = ".."
+  #
+  build_image = false
+  labels = {
+    "app" = var.app_name
+    "redis" = var.redis_db_label
+  }
+  namespace = local.namespace
+  replicas = 1
+  image_tag = var.redis_image_tag
+  deployment_name = local.redis_deployment
+  strategy = {
+    type = "RollingUpdate"
+    max_surge = 1
+    max_unavailable = 0
+  }
+  #######
+  # Pod #
+  #######
+  pod = {
+    container = [{
+      name = "${local.redis_deployment}-container"
+      /***
+      Because we have read_only_root_filesystem = true, Redis will fail to start if it tries to write its AOF/RDB files to /data
+      (its default directory).
+
+      Since we mounted our volume to /wsf_data_dir/redis, add --dir /wsf_data_dir/redis to our args so Redis writes directly to
+      our writable persistent mount.
+      ***/
+      args = ["--appendonly", "yes", "--dir", "/redis"]
+      image = var.redis_image_tag
+      image_pull_policy = "IfNotPresent"
+      liveness_probe = [{
+        initial_delay_seconds = 30  # Delay before the first probe.
+        period_seconds = 10  # How often to perform the probe.
+        timeout_seconds = 3  # Timeout for the probe command.
+        failure_threshold = 3  # Number of consecutive failures before marking unready.
+        success_threshold = 1
+        exec = {
+          command = ["/bin/sh", "-c", "redis-cli ping"]
+          # To enforce a Redis password.
+          # command = ["/bin/sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" ping"]
+        }
+      }]
+      readiness_probe = [{
+        initial_delay_seconds = 5
+        period_seconds = 5
+        timeout_seconds = 3
+        failure_threshold = 3
+        success_threshold = 1
+        exec = {
+          command = ["/bin/sh", "-c", "redis-cli ping"]
+        }
+      }]
+      resources = {  # QoS - Guaranteed
+        limits_cpu = "450m"
+        limits_memory = "1Gi"
+      }
+      security_context = {
+        allow_privilege_escalation = false
+        privileged = false
+        read_only_root_filesystem = true
+      }
+      volume_mounts = [{
+        name = "redis"
+        mount_path = "/redis"
+        read_only = false
+      }]
+    }]
+    # Ensure that the non-root user running the container has the necessary group permissions to
+    # access files in mounted volumes.
+    security_context = {
+      fs_group = 1100
+      run_as_non_root = true
+      run_as_user = 1100
+      run_as_group = 1100
+    }
+    volume_empty_dir = [{
+      name = "redis"
+    }]
+  }
+  #############
+  # Resources #
+  #############
+  service = {
+    name = local.svc_redis
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "redis" = var.redis_db_label
+    }
+    ports = [{
+      name = "redis"
+      service_port = 6379
+      target_port = 6379
+      protocol = "TCP"
+    }]
+    type = "ClusterIP"
+  }
+}
+
+
+
+/***
+You do NOT need a PersistentVolume (PV) for Redis -- PostgreSQL is already your source of truth, and your application is built
+with a classic read-through/write-through cache pattern.
+***/
+module "fin-Redis-StatefulSet" {
+  count = var.k8s_crds ? 0 : /*1*/0
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/statefulset"
   #
@@ -1731,7 +1935,7 @@ module "fin-Redis" {
   }
   namespace = local.namespace
   replicas = 1
-  statefulset_name = local.statefulset_redis
+  statefulset_name = local.redis_statefulset
   update_strategy = {
     type = "RollingUpdate"
   }
@@ -1740,61 +1944,41 @@ module "fin-Redis" {
   #######
   pod = {
     container = [{
-      name = "${local.statefulset_redis}-container"
+      name = "${local.redis_statefulset}-container"
       /***
-      "-c": This is the first argument. It's typically used in conjunction with a shell command
-      (like /bin/sh or /bin/bash) to indicate that the following string should be interpreted as a
-      command string to be executed by the shell. The -c flag tells the shell to read commands from
-      the string argument that follows.
+      Because we have read_only_root_filesystem = true, Redis will fail to start if it tries to write its AOF/RDB files to /data
+      (its default directory).
+
+      Since we mounted our volume to /wsf_data_dir/redis, add --dir /wsf_data_dir/redis to our args so Redis writes directly to
+      our writable persistent mount.
       ***/
-      args = [<<-EOT
-        printf "Initializing postgres...\n"
-        /usr/local/bin/docker-entrypoint.sh postgres --config_file=/postgres/config/postgresql.conf
-        EOT
-      ]
-      command = ["/bin/sh", "-c"]
-      # env = {
-      #   PGDATA = var.postgres_data
-      #   PGPORT = var.postgres_port
-      # }
-      # env_field = [{
-      #   name = "POD_IP"
-      #   field_path = "status.podIP"
-      # }]
-      # env_from_secrets = [
-      #   "${local.statefulset_postgres_master}-secret"
-      # ]
+      args = ["--appendonly", "yes", "--dir", "/redis"]
       image = var.redis_image_tag
       image_pull_policy = "IfNotPresent"
-      # liveness_probe = [{
-      #   initial_delay_seconds = 60  # Delay before the first probe.
-      #   period_seconds = 10  # How often to perform the probe.
-      #   timeout_seconds = 3  # Timeout for the probe command.
-      #   failure_threshold = 3  # Number of consecutive failures before marking unready.
-      #   success_threshold = 1
-      #   exec = {
-      #     command = ["/bin/sh",
-      #       "-c",
-      #       "pg_isready --host=$(POD_IP) --username=$(POSTGRES_USER)"
-      #     ]
-      #   }
-      # }]
-      # readiness_probe = [{
-      #   initial_delay_seconds = 30
-      #   period_seconds = 5
-      #   timeout_seconds = 3
-      #   failure_threshold = 3
-      #   # success_threshold = 1
-      #   exec = {
-      #     # https://www.postgresql.org/docs/current/app-pg-isready.html
-      #     command = ["/bin/sh",
-      #       "-c",
-      #       "pg_isready --host=$(POD_IP) --username=$(POSTGRES_USER)"
-      #     ]
-      #   }
-      # }]
+      liveness_probe = [{
+        initial_delay_seconds = 30  # Delay before the first probe.
+        period_seconds = 10  # How often to perform the probe.
+        timeout_seconds = 3  # Timeout for the probe command.
+        failure_threshold = 3  # Number of consecutive failures before marking unready.
+        success_threshold = 1
+        exec = {
+          command = ["/bin/sh", "-c", "redis-cli ping"]
+          # To enforce a Redis password.
+          # command = ["/bin/sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" ping"]
+        }
+      }]
+      readiness_probe = [{
+        initial_delay_seconds = 5
+        period_seconds = 5
+        timeout_seconds = 3
+        failure_threshold = 3
+        success_threshold = 1
+        exec = {
+          command = ["/bin/sh", "-c", "redis-cli ping"]
+        }
+      }]
       resources = {  # QoS - Guaranteed
-        limits_cpu = "250m"
+        limits_cpu = "450m"
         limits_memory = "1Gi"
       }
       security_context = {
@@ -1803,34 +1987,38 @@ module "fin-Redis" {
         read_only_root_filesystem = true
       }
       volume_mounts = [{
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
-        read_only = false
-      }, {
-        name = "wsf"
-        /***
-        For security reasons, you want to prevent processes running in a container from writing to the
-        container's filesystem. If you make the container's filesystem read-only, you will need to
-        mount a volume in every directory the app writes information; e.g., logs.
-        ***/
-        mount_path = "/var/run/postgresql"  # The path where Postgres stores its data.
-        read_only = false
-      }, {
-        name = "config-volume"
-        mount_path = "/postgres/config"
-        read_only = true
-      }, {
-        name = "writable-initdb-volume"
-        mount_path = "docker-entrypoint-initdb.d"
+        name = "redis"
+        mount_path = "/redis"
         read_only = false
       }]
     }]
+    # Ensure that the non-root user running the container has the necessary group permissions to
+    # access files in mounted volumes.
+    security_context = {
+      fs_group = 1100
+      run_as_non_root = true
+      run_as_user = 1100
+      run_as_group = 1100
+    }
   }
   #############
   # Resources #
   #############
+  volume_claim_templates = [{
+    name = "redis"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+    }
+    volume_mode = "Filesystem"
+    access_modes = ["ReadWriteOnce"]
+    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
+    # for less than 50GB, the request is rounded up to 50GB.
+    storage = "50Gi"
+    storage_class_name = "oci-bv"
+  }]
   service = {
-    name = local.svc_redis
+    name = local.svc_redis_statefulset
     namespace = local.namespace
     labels = {
       "app" = var.app_name
