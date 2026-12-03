@@ -111,6 +111,39 @@ func GetPostgresDefaultPassword() string {
   return "postgres"  //Default value.
 }
 
+func GetPostgresPathToAdminScript() string {
+  if ev, exists := os.LookupEnv("POSTGRES_PATH_ADMIN_SCRIPT"); exists {
+    return ev
+  }
+  return "../IaC-app/utilities/postgres/sql/baseline/admin/"  //Default value.
+}
+
+func GetPostgresAdminUser() string {
+  if ev, exists := os.LookupEnv("POSTGRES_ADMIN_USER"); exists {
+    return ev
+  }
+  return "admin_user"  //Default value.
+}
+
+func GetPostgresAdminPassword() string {
+  if ev, exists := os.LookupEnv("POSTGRES_ADMIN_PASSWORD"); exists {
+    return ev
+  }
+  return "12345"  //Default value.
+}
+
+func GetPostgresAdminDb() string {
+  if ev, exists := os.LookupEnv("POSTGRES_ADMIN_DB"); exists {
+    return ev
+  }
+  return "finances"  //Default value.
+}
+
+
+
+
+
+
 func GetServerShutdownTimeout(correlationId string) time.Duration {
   //Enforce a timeout during the Shutdown call.
   if ev, exists := os.LookupEnv("SERVER_SHUTDOWN_TIMEOUT"); exists {

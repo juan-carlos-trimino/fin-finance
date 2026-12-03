@@ -823,6 +823,7 @@ module "fin-finances-empty" {  # Using emptyDir.
       POSTGRES_DB = var.postgres_db
       POSTGRES_USER = var.postgres_user
       POSTGRES_PASSWORD = var.postgres_password
+      POSTGRES_PATH_ADMIN_SCRIPT = var.postgres_path_admin_scripts
     }
     type = "Opaque"
     immutable = true

@@ -301,6 +301,16 @@ variable postgres_sql_path {
   type = string
 }
 
+
+variable postgres_path_admin_scripts {
+  description = "Path to the script to create the admin database."
+  default = "<required>"
+  sensitive = true
+  type = string
+}
+
+
+
 #########
 # Redis #
 #########

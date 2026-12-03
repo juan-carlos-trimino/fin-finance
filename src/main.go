@@ -63,13 +63,8 @@ const (
 //////////////////////////
   //https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING
 
-  admin_user = "admin_user"
-  admin_password = "12345"
-  admin_dbname = "finances"
   sslmode = "disable"  //Or "require", "prefer", etc., depending on your setup.
   connect_timeout = 4  //Maximum time to wait while connecting, in seconds.
-  pathToScripts = "../IaC-app/utilities/postgres/sql/baseline/admin/"
-  pathToScriptsK8s = "/postgres-utilities/postgres/sql/baseline/admin/"
 
 //////////////////////////
 )
@@ -204,7 +199,8 @@ func main() {
   }
   //Connection pool.
   connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s",
-    config.GetPostgresHost(falseCorrelationId), config.GetPostgresPort(), admin_user, admin_password, admin_dbname, connect_timeout, sslmode)
+    config.GetPostgresHost(falseCorrelationId), config.GetPostgresPort(), config.GetPostgresAdminUser(),
+    config.GetPostgresAdminPassword(), config.GetPostgresAdminDb(), connect_timeout, sslmode)
   logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), falseCorrelationId)
   dbInstance := bank.InitializeBsPool(context.Background(), connString, falseCorrelationId)
   if dbInstance == nil {
@@ -213,21 +209,21 @@ func main() {
   defer dbInstance.Close()
   dbInstance.VerifyConnection(context.Background(), falseCorrelationId)
   //Database.
-  if config.GetK8s(falseCorrelationId) {  //If using K8s.
-    ok := bank.ExecuteSqlScripts(pathToScriptsK8s, config.GetPostgresHost(falseCorrelationId), config.GetPostgresDefaultUser(),
-          config.GetPostgresDefaultPassword(), config.GetPostgresDefaultDb(), admin_user, admin_password, admin_dbname,
-          sslmode, config.GetPostgresPort(), connect_timeout, falseCorrelationId)
+  // if config.GetK8s(falseCorrelationId) {  //If using K8s.
+    ok := bank.ExecuteSqlScripts(config.GetPostgresPathToAdminScript(), config.GetPostgresHost(falseCorrelationId),
+          config.GetPostgresDefaultUser(), config.GetPostgresDefaultPassword(), config.GetPostgresDefaultDb(), config.GetPostgresAdminUser(),
+          config.GetPostgresAdminPassword(), config.GetPostgresAdminDb(), sslmode, config.GetPostgresPort(), connect_timeout, falseCorrelationId)
     if !ok {
       panic("Call to ExecuteSqlScripts failed.")
     }
-  } else {  //If using the terminal.
-    ok := bank.ExecuteSqlScripts(pathToScripts, config.GetPostgresHost(falseCorrelationId), config.GetPostgresDefaultUser(),
-          config.GetPostgresDefaultPassword(), config.GetPostgresDefaultDb(), admin_user, admin_password, admin_dbname, sslmode,
-          config.GetPostgresPort(), connect_timeout, falseCorrelationId)
-    if !ok {
-      panic("Call to ExecuteSqlScripts failed.")
-    }
-  }
+  // } else {  //If using the terminal.
+  //   ok := bank.ExecuteSqlScripts(config.GetPostgresPathToAdminScript(), config.GetPostgresHost(falseCorrelationId),
+  //         config.GetPostgresDefaultUser(), config.GetPostgresDefaultPassword(), config.GetPostgresDefaultDb(), admin_user,
+  //         admin_password, admin_dbname, sslmode, config.GetPostgresPort(), connect_timeout, falseCorrelationId)
+  //   if !ok {
+  //     panic("Call to ExecuteSqlScripts failed.")
+  //   }
+  // }
   /***
   Compile all templates from all sub-directories into memory.
   Pass the root virtual filesystem into te renderer initialization function.
