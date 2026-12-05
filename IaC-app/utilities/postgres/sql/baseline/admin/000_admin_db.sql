@@ -41,6 +41,7 @@ BEGIN
 END;
 $$;
 
+\getenv DB_NAME POSTGRES_ADMIN_DB
 /***
 Execute the function and pipe the result to a psql variable.
 For numbers, identifiers, and table names do not use single quotes (:var-name); for text strings, wrap the variable in single quotes
@@ -96,15 +97,25 @@ END
 $$;
 
 DROP ROLE IF EXISTS admin_user;
+-- Read the environment variable directly into a psql variable (no CLI args needed).
+\getenv USER_PWD POSTGRES_ADMIN_PASSWORD
+-- Interpolate the psql variable OUTSIDE the DO block into a session setting (Do Not Substitute Inside DO $$ ... $$ Blocks).
+SET session.user_pwd = :'USER_PWD';
 -- Create individual users.
 DO $$  -- The anonymous block executes procedural logic directly on the server.
 BEGIN
-  CREATE ROLE admin_user WITH LOGIN INHERIT PASSWORD '12345' NOSUPERUSER NOCREATEROLE NOCREATEDB CONNECTION LIMIT -1 IN ROLE admin_role;
+  EXECUTE format(
+    'CREATE ROLE admin_user WITH LOGIN INHERIT PASSWORD %L NOSUPERUSER NOCREATEROLE NOCREATEDB CONNECTION LIMIT -1 IN ROLE admin_role;',
+    -- Read and safely quote it INSIDE the DO block using format('%L', ...)
+    current_setting('session.user_pwd')
+  );
 EXCEPTION
   WHEN duplicate_object THEN
     RAISE NOTICE 'Role "admin_user" already exists, skipping...';
 END
 $$;
+-- Clear the session setting.
+RESET session.user_pwd;
 
 /********************************************************************************************************************************
                                                      *** DATABASE ***
