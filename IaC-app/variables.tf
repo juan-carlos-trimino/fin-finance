@@ -1,6 +1,13 @@
-####################
-# GLOBAL VARIABLES #
-####################
+###################################################################################################
+#                             CONFIDENTIAL/SENSITIVE INFORMATION                                  #
+###################################################################################################
+# Create a file with an extension of .auto.tfvars; e.g., tf_secrets.auto.tfvars. Next, add a line #
+# to this file for every variable below; e.g.,                                                    #
+# variable_name = "xxx...xxx"                                                                     #
+#                                                                                                 #
+# IMPORTANT: Because this file contains confidential/sensitive information, do not push the file  #
+#            to a version control system. This file is meant to be on your local system only.     #
+###################################################################################################
 variable app_name {
   type = string
   description = "The name of the application."
@@ -13,24 +20,42 @@ variable app_version {
   default = "1.0.0"
 }
 
-# Configure the Go server's host/bind address to 0.0.0.0 (or an empty string "" so Go listens on :8080 across all
-# network interfaces).
+variable build_image {
+  type = bool
+  default = true
+}
+
+/***
+Configure the Go server's host/bind address to 0.0.0.0 (or an empty string "" so Go listens on :8080 across all
+network interfaces).
+**/
 variable app_host {
   type = string
-  description = "The application server."
+  description = "The application server for K8s."
   default = ""
 }
 
-variable empty_dir {
-  type = bool
-  description = "Deployment type: empty-dir."
-  default = false
+variable cluster_domain_suffix {
+  type = string
+  description = "FQDN: service-name.namespace.svc.cluster.local"
+  default = ".svc.cluster.local"
 }
 
-variable persistent_disk {
-  type = bool
-  description = "Deployment type: persistent disk."
-  default = false
+/***
+Traefik terminates TLS at the edge: External clients connect to Traefik over HTTPS (443), Traefik decrypts the traffic using its
+own TLS certificate, and Traefik forwards plain HTTP traffic inside the cluster to the Service/Pod on port 8080.
+
+Port 8443 stays strictly for local terminal testing: You only use 8443 when running your binary locally with RUNNING_K8S = false
+(NewSelfSignedTLSConfig()).
+***/
+variable app_host_port {
+  description = "The application server port for K8s."
+  type = number
+  default = 8080
+  validation {
+    condition = var.app_host_port > 0 && var.app_host_port < 65536
+    error_message = "app_host_port must be a valid TCP port between 1 and 65535."
+  }
 }
 
 variable pprof {
@@ -39,15 +64,36 @@ variable pprof {
   default = false
 }
 
-variable build_image {
+/***
+PreventProbesOutput suppresses console/stdout log entries for Kubernetes health check requests (such as /liveness and /readiness)
+so they don't flood your application logs.
+
+How It Works in Your App
+1. The problem it solves: In Kubernetes, kubelet sends HTTP GET requests to /liveness and /readiness every few seconds on every pod.
+   With many replicas, that generates dozens of repetitive 200 OK log lines every minute -- burying real user traffic and error logs.
+2. When PreventProbesOutput is true: Your HTTP logging middleware checks if the incoming request path is a health probe (like
+   /liveness or /readiness) and skips writing the normal INFO request/response log to stdout (while still returning HTTP 200 OK to
+   Kubernetes so the pod stays healthy).
+3. When PreventProbesOutput is false: Every probe hit is logged just like a regular user request, which is useful when debugging
+   probe routing or startup issues locally.
+***/
+variable prevent_probes_output {
   type = bool
+  description = "It suppresses console/stdout log entries for Kubernetes health check requests."
   default = true
 }
 
-variable cluster_domain_suffix {
-  type = string
-  description = "FQDN: service-name.namespace.svc.cluster.local"
-  default = ".svc.cluster.local"
+/***
+Phase 1:
+  reverse_proxy = true
+  k8s_crds = true
+Phase 2:
+  reverse_proxy = true
+  k8s_crds = false
+***/
+variable reverse_proxy {
+  type = bool
+  default = false
 }
 
 /***
@@ -85,14 +131,15 @@ variable k8s_crds {  # CustomResourceDefinitions
   default = false
 }
 
-# Phase 1:
-# reverse_proxy = true
-# k8s_crds = true
-# Phase 2:
-# reverse_proxy = true
-# k8s_crds = false
-variable reverse_proxy {
+variable empty_dir {
   type = bool
+  description = "Deployment type: empty-dir."
+  default = false
+}
+
+variable persistent_disk {
+  type = bool
+  description = "Deployment type: persistent disk."
   default = false
 }
 
@@ -101,30 +148,24 @@ variable db_postgres {
   default = false
 }
 
-######################################
-# CONFIDENTIAL/SENSITIVE INFORMATION #
-###################################################################################################
-# Create a file with an extension of .auto.tfvars; e.g., tf_secrets.auto.tfvars. Next, add a line #
-# to this file for every variable below; e.g.,                                                    #
-# variable_name = "xxx...xxx"                                                                     #
-#                                                                                                 #
-# IMPORTANT: Because this file contains confidential/sensitive information, do not push the file  #
-#            to a version control system. This file is meant to be on your local system only.     #
-###################################################################################################
-# Storage #
-###########
-# To view the Object Storage namespace string, do the following:
-# Open the Profile menu and click Tenancy: <tenancy_name>. The namespace string is listed under
-# Object Storage Settings.
+#######
+# OCI #
+#######
+/***
+To view the Object Storage namespace string, do the following:
+ Open the Profile menu and click Tenancy: <tenancy_name>. The namespace string is listed under Object Storage Settings.
+***/
 variable obj_storage_ns {
   type = string
   sensitive = true
 }
 
-# From the top navigation bar, find your region.
-# From the table in "Regions and Availability Domains," find your region's <region-identifier>.
-# Example: us-ashburn-1
-# https://docs.oracle.com/en-us/iaas/Content/General/Concepts/regions.htm
+/***
+From the top navigation bar, find your region.
+From the table in "Regions and Availability Domains," find your region's <region-identifier>.
+Example: us-ashburn-1
+https://docs.oracle.com/en-us/iaas/Content/General/Concepts/regions.htm
+***/
 variable region {
   description = "An OCI region."
   type = string
@@ -190,12 +231,14 @@ variable traefik_gateway_password {
   type = string
 }
 
-# Digital Ocean
-# From the left menu:
-# (1) Select API
-# (2) From the Tokens tab, select the Generate New Token button.
-#     Scopes: read/write.
-# (3) The token has an expiration date; ensure the token is valid.
+/***
+Digital Ocean
+From the left menu:
+  (1) Select API
+  (2) From the Tokens tab, select the Generate New Token button.
+      Scopes: read/write.
+  (3) The token has an expiration date; ensure the token is valid.
+***/
 variable traefik_dns_api_token {
   default = "<required>"
   sensitive = true
@@ -267,6 +310,19 @@ variable postgres_password {
   type = string
 }
 
+variable postgres_sslmode {
+  description = "For connection string."
+  default = "<required>"
+  sensitive = true
+  type = string
+}
+
+variable postgres_connect_timeout {
+  description = "It prevents hanging indefinitely if the database host is unreachable."
+  default = 4
+  type = number
+}
+
 variable postgres_replication_password {
   description = "REPLICATION_PASSWORD: Secret for PostgreSQL Authentication."
   default = "<required>"
@@ -296,11 +352,10 @@ variable postgres_script_path {
   type = string
 }
 
-variable postgres_sql_path {
-  default = "./utilities/postgres/sql"
-  type = string
-}
-
+# variable postgres_sql_path {//jct
+#   default = "./utilities/postgres/sql"
+#   type = string
+# }
 
 variable postgres_path_admin_scripts {
   description = "Path to the script to create the admin database."
@@ -309,7 +364,26 @@ variable postgres_path_admin_scripts {
   type = string
 }
 
+variable postgres_admin_user {
+  description = "The user of the admistrator db."
+  default = "<required>"
+  sensitive = true
+  type = string
+}
 
+variable postgres_admin_password {
+  description = "The password for the admistrator db."
+  default = "<required>"
+  sensitive = true
+  type = string
+}
+
+variable postgres_admin_db {
+  description = "The name of the admin db."
+  default = "<required>"
+  sensitive = true
+  type = string
+}
 
 #########
 # Redis #
@@ -322,4 +396,13 @@ variable redis_image_tag {
 variable redis_db_label {
   type = string
   default = "redis"
+}
+
+######################################
+# Amazon S3 (Simple Storage Service) #
+######################################
+variable s3_storage {
+  description = "Enable/disable usage of S3."
+  default = false
+  type = bool
 }
