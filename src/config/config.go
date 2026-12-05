@@ -2,217 +2,103 @@ package config
 
 import (
   "fmt"
-  "github.com/juan-carlos-trimino/go-logger"
   "os"
+  "os/user"
   "strconv"
   "time"
 )
 
-func GetServer() string {
-  if ev, exists := os.LookupEnv("APP_HOST"); exists {
-    return ev
-  }
-  return "localhost"  //Default value.
-}
+/***
+Call at the top of main() before environment variables are reqiored.
 
-func GetHttp(correlationId string) bool {
-  if ev, exists := os.LookupEnv("HTTP"); exists {
-    v, err := strconv.ParseBool(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: true).", err), correlationId)
+InitEnvDefaults sets missing environment variables in the process environment so both the Go app and child processes (like psql)
+inherit them.
+***/
+func InitEnvDefaults() error {
+  defaults := map[string]string{
+    "USER": defaultUser(),
+    "APP_HOST": "localhost",
+    "HTTP": "true",
+    "HTTP_PORT": "8080",
+    "HTTPS": "false",
+    "HTTPS_PORT": "8443",
+    "SERVER_SHUTDOWN_TIMEOUT": "15s",  //Enforce a timeout during the Shutdown call.
+    "POSTGRES_DB": "postgres",
+    "POSTGRES_USER": "postgres",
+    "POSTGRES_PASSWORD": "postgres",
+    "POSTGRES_PATH_ADMIN_SCRIPT": "../IaC-app/utilities/postgres/sql/baseline/admin/",
+    "POSTGRES_ADMIN_DB": "finances",
+    "POSTGRES_ADMIN_USER": "admin_user",
+    "POSTGRES_ADMIN_PASSWORD": "12345",
+    "PGPORT": "5432",
+    "POSTGRES_SERVICE": "localhost",
+    "POSTGRES_SSLMODE": "disable",
+    "POSTGRES_CONNECT_TIMEOUT": "4",
+    "POSTGRES_APP_NAME": "terminal",
+    "REDIS_SERVICE": "localhost:6379",
+    "PPROF": "false",
+    "PREVENT_PROBES_OUTPUT": "false",
+    "RUNNING_K8S": "false",
+    "S3_STORAGE": "false",
+  }
+  for key, defaultVal := range defaults {
+    //Only fills in keys that were neither set by Kubernetes nor baked into the image.
+    if _, exists := os.LookupEnv(key); !exists {
+      if err := os.Setenv(key, defaultVal); err != nil {
+        return fmt.Errorf("Failed to set default environment variable %s: %w", key, err)
+      }
     }
   }
-  return true
+  return nil
 }
 
-func GetHttpPort(correlationId string) int {
-  if ev, exists := os.LookupEnv("HTTP_PORT"); exists {
-    v, err := strconv.Atoi(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: 8080).", err), correlationId)
-    }
+/***
+GetEnv reads an environment variable as T (string, int, bool, or time.Duration).
+Panics at startup if missing or invalid so misconfigurations fail fast.
+***/
+func GetEnv[T any](key string) T {
+  val, exists := os.LookupEnv(key)
+  if !exists {
+    panic(fmt.Sprintf("Required environment variable %s is not set", key))
   }
-  return 8080
+  var zero T
+  var parsed any
+  var err error
+  switch any(zero).(type) {
+  case string:
+    parsed = val
+  case int:
+    parsed, err = strconv.Atoi(val)
+  case int32:
+    var v int64
+    /***
+    strconv.ParseInt always returns int64 -- the 32 just tells ParseInt to return a range error if the number doesn't fit in 32
+    bits (-2,147,483,648 to 2,147,483,647).
+    Why int32 Is Useful Alongside int64
+    * int32 matches libraries like pgxpool.Config (config.MaxConns and config.MinConns are int32).
+    * int64 matches things like LOCK_ID for pg_advisory_lock(bigint) or file/byte sizes.
+    ***/
+    v, err = strconv.ParseInt(val, 10/*base*/, 32/*size*/)
+    parsed = int32(v)
+  case int64:
+    parsed, err = strconv.ParseInt(val, 10, 64)
+  case bool:
+    parsed, err = strconv.ParseBool(val)
+  case time.Duration:
+    parsed, err = time.ParseDuration(val)
+  default:
+    panic(fmt.Sprintf("Unsupported type %T for environment variable %s", zero, key))
+  }
+  //
+  if err != nil {
+    panic(fmt.Sprintf("Invalid value for %s (%q): %v", key, val, err))
+  }
+  return parsed.(T)
 }
 
-func GetHttps(correlationId string) bool {
-  if ev, exists := os.LookupEnv("HTTPS"); exists {
-    v, err := strconv.ParseBool(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: false).", err), correlationId)
-    }
+func defaultUser() string {
+  if u, err := user.Current(); err == nil && u.Username != "" {
+    return u.Username
   }
-  return false
-}
-
-func GetHttpsPort(correlationId string) int {
-  if ev, exists := os.LookupEnv("HTTPS_PORT"); exists {
-    v, err := strconv.Atoi(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: 8443).", err), correlationId)
-    }
-  }
-  return 8443
-}
-
-func GetK8s(correlationId string) bool {
-  if ev, exists := os.LookupEnv("K8S"); exists {
-    v, err := strconv.ParseBool(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: false).", err), correlationId)
-    }
-  }
-  return false
-}
-
-func GetPostgresHost(correlationId string) string {
-  if GetK8s(correlationId) {
-    return "fin-postgres-master-headless"
-  }
-  return "localhost"
-}
-
-func GetPostgresPort() int {
-  if ev, exists := os.LookupEnv("PGPORT"); exists {
-    v, _ := strconv.Atoi(ev)
-    return v
-  }
-  return 5432
-}
-
-func GetPostgresDefaultDb() string {
-  if ev, exists := os.LookupEnv("POSTGRES_DB"); exists {
-    return ev
-  }
-  return "postgres"  //Default value.
-}
-
-func GetPostgresDefaultUser() string {
-  if ev, exists := os.LookupEnv("POSTGRES_USER"); exists {
-    return ev
-  }
-  return "postgres"  //Default value.
-}
-
-func GetPostgresDefaultPassword() string {
-  if ev, exists := os.LookupEnv("POSTGRES_PASSWORD"); exists {
-    return ev
-  }
-  return "postgres"  //Default value.
-}
-
-func GetPostgresPathToAdminScript() string {
-  if ev, exists := os.LookupEnv("POSTGRES_PATH_ADMIN_SCRIPT"); exists {
-    return ev
-  }
-  return "../IaC-app/utilities/postgres/sql/baseline/admin/"  //Default value.
-}
-
-func GetPostgresAdminUser() string {
-  if ev, exists := os.LookupEnv("POSTGRES_ADMIN_USER"); exists {
-    return ev
-  }
-  return "admin_user"  //Default value.
-}
-
-func GetPostgresAdminPassword() string {
-  if ev, exists := os.LookupEnv("POSTGRES_ADMIN_PASSWORD"); exists {
-    return ev
-  }
-  return "12345"  //Default value.
-}
-
-func GetPostgresAdminDb() string {
-  if ev, exists := os.LookupEnv("POSTGRES_ADMIN_DB"); exists {
-    return ev
-  }
-  return "finances"  //Default value.
-}
-
-
-
-
-
-
-func GetServerShutdownTimeout(correlationId string) time.Duration {
-  //Enforce a timeout during the Shutdown call.
-  if ev, exists := os.LookupEnv("SERVER_SHUTDOWN_TIMEOUT"); exists {
-    v, err := strconv.ParseInt(ev, 10/*base*/, 64/*size*/)
-    if err == nil {
-      return time.Duration(v) * time.Second
-    } else {
-      logger.LogInfo(fmt.Sprintf("SERVER_SHUTDOWN_TIMEOUT parsing error: %v", err), correlationId)
-    }
-  }
-  return 15 * time.Second  //Seconds.
-}
-
-func GetPprof(correlationId string) bool {
-  if ev, exists := os.LookupEnv("PPROF"); exists {
-    v, err := strconv.ParseBool(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: false).", err), correlationId)
-    }
-  }
-  return false
-}
-
-func GetLetsEncryptCert(correlationId string) bool {
-  if ev, exists := os.LookupEnv("LE_CERT"); exists {
-    v, err := strconv.ParseBool(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: false).", err), correlationId)
-    }
-  }
-  return false
-}
-
-func GetEnvironmentVariableUser() string {
-  //Read the process' environment variable.
-  if ev, exists := os.LookupEnv("USER"); exists {
-    return ev
-  }
-  return ""  //Default value.
-}
-
-func GetPreventProbesOutput(correlationId string) bool {
-  if ev, exists := os.LookupEnv("PREVENT_PROBES_OUTPUT"); exists {
-    v, err := strconv.ParseBool(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: false).", err), correlationId)
-    }
-  }
-  return false
-}
-
-func GetAlwaysDbAdmin(correlationId string) bool {
-  /***
-  When set to true, the script is run whether the admin database exists or not. Otherwise, the script is run only when the
-  database does not exist.
-  ***/
-  if ev, exists := os.LookupEnv("ALWAYS_DB_ADMIN"); exists {
-    v, err := strconv.ParseBool(ev)
-    if err == nil {
-      return v
-    } else {
-      logger.LogInfo(fmt.Sprintf("%s - (Default: false).", err), correlationId)
-    }
-  }
-  return false
+  return strconv.Itoa(os.Getuid())
 }
