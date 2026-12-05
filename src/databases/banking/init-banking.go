@@ -343,8 +343,7 @@ func ExecuteSqlScripts(correlationId string) bool {
         "-f", fileName,
         "-v", "ON_ERROR_STOP=1",
         "-v", fmt.Sprintf("LOCK_ID=%s", getMigrationLockID()),
-        "-v", "LOCK_TIMEOUT='5s'",  //Keep the single quotes in the string value.
-        "-v", fmt.Sprintf("ALWAYS_DB_ADMIN=%s", strconv.FormatBool(config.GetAlwaysDbAdmin(correlationId))))
+        "-v", "LOCK_TIMEOUT='5s'")  //Keep the single quotes in the string value.
     } else {
       /***
       Scenario B (Subsequent Application Boots):
