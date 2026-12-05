@@ -8,6 +8,7 @@ package banking
 import (
   "bytes"
   "context"
+  "errors"
   "fmt"
   "finance/config"
   "github.com/jackc/pgx/v5"
@@ -62,7 +63,18 @@ func getMigrationLockID() string {
 }
 
 //Initialize the connection pool.
-func InitializeBsPool(ctx context.Context, connString, correlationId string) *banking {
+func InitializeBsPool(ctx context.Context, correlationId string) *banking {
+  pg_service := config.GetEnv[string]("POSTGRES_SERVICE")
+  pg_port := config.GetEnv[int]("PGPORT")
+  pg_admin_user := config.GetEnv[string]("POSTGRES_ADMIN_USER")
+  pg_admin_pw := config.GetEnv[string]("POSTGRES_ADMIN_PASSWORD")
+  pg_admin_db := config.GetEnv[string]("POSTGRES_ADMIN_DB")
+  pg_sslmode := config.GetEnv[string]("POSTGRES_SSLMODE")
+  pg_connect_timeout := config.GetEnv[int]("POSTGRES_CONNECT_TIMEOUT")
+  pg_app_name := config.GetEnv[string]("POSTGRES_APP_NAME")
+  connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s application_name=%s",
+    pg_service, pg_port, pg_admin_user, pg_admin_pw, pg_admin_db, pg_connect_timeout, pg_sslmode, pg_app_name)
+  // logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), falseCorrelationId)
   /***
   The anonymous function passed to bsOnce.Do will be executed only once across all calls to
   InitializeBsPool(), even if multiple goroutines call it concurrently. This ensures thread-safe
@@ -125,7 +137,23 @@ func GetBsInstance() (*banking) {
   }
 }
 
-func ExecuteSqlScripts(dirPath, host, defaultUser, defaultPw, defaultDb, targetUser, targetPw, targetDb, sslmode string, port, connect_timeout int, correlationId string) bool {
+func ExecuteSqlScripts(correlationId string) bool {
+  dirPath := config.GetEnv[string]("POSTGRES_PATH_ADMIN_SCRIPT")
+  host := config.GetEnv[string]("POSTGRES_SERVICE")
+  defaultUser := config.GetEnv[string]("POSTGRES_USER")
+  defaultPw := config.GetEnv[string]("POSTGRES_PASSWORD")
+  defaultDb := config.GetEnv[string]("POSTGRES_DB")
+  targetUser := config.GetEnv[string]("POSTGRES_ADMIN_USER")
+  targetPw := config.GetEnv[string]("POSTGRES_ADMIN_PASSWORD")
+  targetDb := config.GetEnv[string]("POSTGRES_ADMIN_DB")
+  port := config.GetEnv[int]("PGPORT")
+  pg_sslmode := config.GetEnv[string]("POSTGRES_SSLMODE")
+  pg_connect_timeout := config.GetEnv[int]("POSTGRES_CONNECT_TIMEOUT")
+  pg_app_name := config.GetEnv[string]("POSTGRES_APP_NAME")
+  //Connection pool.
+  connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s application_name=%s",
+    host, port, targetUser, targetPw, targetDb, pg_connect_timeout, pg_sslmode, pg_app_name)
+  logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), correlationId)
   if !isDbNameValid(targetDb) {
     logger.LogInfo("Invalid database name " + targetDb, correlationId)
     return false
@@ -309,15 +337,14 @@ func ExecuteSqlScripts(dirPath, host, defaultUser, defaultPw, defaultDb, targetU
       table layout or stored procedure inside it. It finishes successfully. Go then proceeds to look at your incremental patches
       (001_xxx.sql onwards).
       ***/
-      connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s", host, port, defaultUser, defaultPw,
-        defaultDb, connect_timeout, sslmode)
+      connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s application_name=%s",
+        host, port, defaultUser, defaultPw, defaultDb, pg_connect_timeout, pg_sslmode, pg_app_name)
       cmd = exec.Command("psql", "--quiet", "--tuples-only", "--no-align", "--echo-errors", connString,
         "-f", fileName,
         "-v", "ON_ERROR_STOP=1",
         "-v", fmt.Sprintf("LOCK_ID=%s", getMigrationLockID()),
         "-v", "LOCK_TIMEOUT='5s'",  //Keep the single quotes in the string value.
-        "-v", fmt.Sprintf("ALWAYS_DB_ADMIN=%s", strconv.FormatBool(config.GetAlwaysDbAdmin(correlationId))),
-        "-v", fmt.Sprintf("DB_NAME=%s", targetDb))
+        "-v", fmt.Sprintf("ALWAYS_DB_ADMIN=%s", strconv.FormatBool(config.GetAlwaysDbAdmin(correlationId))))
     } else {
       /***
       Scenario B (Subsequent Application Boots):
@@ -326,8 +353,8 @@ func ExecuteSqlScripts(dirPath, host, defaultUser, defaultPw, defaultDb, targetU
       tables. It hits the \q statement, exits gracefully with code 0, and allows Go to jump instantly to parsing the incremental
       patches.
       ***/
-      connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s", host, port,
-        targetUser, targetPw, targetDb, connect_timeout, sslmode)
+      connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s application_name=%s",
+        host, port, targetUser, targetPw, targetDb, pg_connect_timeout, pg_sslmode, pg_app_name)
       cmd = exec.Command("psql", "--quiet", "--tuples-only", "--no-align", "--echo-errors", connString,
         "-f", fileName,
         "-v", "ON_ERROR_STOP=1",
@@ -426,10 +453,21 @@ func BytePtr(b byte) *byte {
   return &b
 }
 
+/***
+The SQLSTATE 3D000 message is completely normal on a fresh deployment -- and it's actually a clean signal that the startup
+bootstrap logic is working as intended.
+"failed to connect to `user=admin_user database=finances`: 127.0.0.1:5432 (localhost): server error: FATAL: database \"finances\" does not exist (SQLSTATE 3D000)"
+***/
 func (bs *banking) VerifyConnection(ctx context.Context, correlationId string) bool {
   err := bs.bsPool.Ping(ctx)
   if err != nil {
-    logger.LogInfo(fmt.Sprintf("%+v", err), correlationId)
+    var pgErr *pgconn.PgError
+    if errors.As(err, &pgErr) && (pgErr.Code == "3D000" || pgErr.Code == "28P01") {
+      logger.LogInfo(fmt.Sprintf("banking.VerifyConnection: %+v - Database 'finances' or 'admin_user' not initialized yet...", err),
+        correlationId)
+    } else {
+      logger.LogInfo(fmt.Sprintf("banking.VerifyConnection: %+v", err), correlationId)
+    }
     return false
   }
   logger.LogInfo("Connected to PostgreSQL database!", correlationId)
