@@ -52,14 +52,7 @@ value using \gset, explicitly cast the function call to 'text' or 'varchar' in t
 string "t" or "f" instead of a raw boolean type.
 ***/
 SELECT pg_temp.does_db_exist(:'DB_NAME')::TEXT AS db_exists \gset
-/***
-Evaluate complex condition as a boolean result.
-To pass a boolean parameter into a psql script, pass the literal string "true" or "false" using the "-v" or "--variable" flag.
-Because psql substitutes variables as raw text directly into the script, the script must either wrap the variable in single quotes
-or cast it explicitly to a boolean data type.
-**/
-SELECT (:db_exists AND NOT :ALWAYS_DB_ADMIN) AS run_script \gset
-\if :run_script
+\if :db_exists
   \qecho Database :'DB_NAME' exists. Halting script execution...
   \q
 \else
