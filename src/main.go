@@ -14,16 +14,21 @@ import (
   admin "finance/webfinances/wfadmin"  //Importing a package and assigning it a local alias.
   bank "finance/databases/banking"  //Importing a package and assigning it a local alias.
   "context"
+  "crypto/ecdsa"
+  "crypto/elliptic"
+  "crypto/rand"
   "crypto/tls"
+  "crypto/x509"
+  "crypto/x509/pkix"
   "embed"
   "errors"
   "finance/config"
   "finance/renderer"
-  "finance/security"
   "finance/webfinances"
   banking "finance/webfinances/wfbanking"  //Importing a package and assigning it a local alias.
   "fmt"
   "io/fs"
+  "math/big"
   "net"
   "net/http"
   "net/http/pprof"
@@ -43,7 +48,6 @@ import (
   "github.com/juan-carlos-trimino/go-os"
   "github.com/juan-carlos-trimino/go-s3storage"
   sess "github.com/juan-carlos-trimino/go-sessions"
-  "golang.org/x/crypto/acme/autocert"
   "github.com/redis/go-redis/v9"
   "mime"
   "os"
@@ -58,19 +62,10 @@ import (
 
 const (
   bucketName string = "fin-finances"
-  dataDirName string = "wsf_data_dir"
-  falseCorrelationId = "-1"
-//////////////////////////
-  //https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING
-
-  sslmode = "disable"  //Or "require", "prefer", etc., depending on your setup.
-  connect_timeout = 4  //Maximum time to wait while connecting, in seconds.
-
-//////////////////////////
+  falseCorrelationId string = "-1"
 )
 
 var (
-  redis_addr string
   /***
   Embed the folder safely from the project root where main.go lives.
   Because you are using //go:embed, Go isn't reading files off a slow hard drive or SSD. It is reading strings directly from your
@@ -118,7 +113,7 @@ func (h *handlers) ServeHTTP(res http.ResponseWriter, req *http.Request) {
     correlationId = falseCorrelationId
   }
   var prevent_probes bool = !((strings.EqualFold("/liveness", req.URL.Path) ||
-                            strings.EqualFold("/readiness", req.URL.Path)) && config.GetPreventProbesOutput(correlationId))
+                            strings.EqualFold("/readiness", req.URL.Path)) && config.GetEnv[bool]("PREVENT_PROBES_OUTPUT"))
   if prevent_probes {
     logger.LogInfo("Entering ServeHTTP/main.", correlationId)
     logger.LogInfo("Method: " + req.Method + ", Request URI: " + req.RequestURI, correlationId)
@@ -148,21 +143,29 @@ func main() {
   //Initialize the async logger infrastructure immediately.
   logger.InitLogger()
   defer logger.CloseLogger()  //Ensure all logs flush gracefully on shutdown.
-  if !config.GetHttp(falseCorrelationId) && !config.GetHttps(falseCorrelationId) {
-    logger.LogInfo("You can run only HTTP (default), only HTTPS (set environment variables to:" +
-      " HTTP=false and HTTPS=true), or both (set environment variable to: HTTPS=true).", falseCorrelationId)
-    return
+  if err := config.InitEnvDefaults(); err != nil {
+    panic(err)
   }
   //
-  if config.GetHttp(falseCorrelationId) {
-    logger.LogInfo("Using HTTP PORT: " + strconv.Itoa(config.GetHttpPort(falseCorrelationId)), falseCorrelationId)
+  if !config.GetEnv[bool]("RUNNING_K8S") {
+    logger.LogInfo("You can run only HTTP (default), only HTTPS (set environment variables to:" +
+      " HTTP=false and HTTPS=true), or both (set environment variable to: HTTPS=true).", falseCorrelationId)
+    if !config.GetEnv[bool]("HTTP") && !config.GetEnv[bool]("HTTPS") {
+      return
+    }
   }
-  logger.LogInfo("Server: " + config.GetServer(), falseCorrelationId)
-  if config.GetHttps(falseCorrelationId) {
-    logger.LogInfo("Using HTTPS PORT: " + strconv.Itoa(config.GetHttpsPort(falseCorrelationId)), falseCorrelationId)
+  //
+  if config.GetEnv[bool]("HTTP") {
+    logger.LogInfo("Using HTTP PORT: " + config.GetEnv[string]("HTTP_PORT"), falseCorrelationId)
+  }
+  logger.LogInfo("Server: " + config.GetEnv[string]("APP_HOST"), falseCorrelationId)
+  if !config.GetEnv[bool]("RUNNING_K8S") {
+    if config.GetEnv[bool]("HTTPS") {
+      logger.LogInfo("Using HTTPS PORT: " + config.GetEnv[string]("HTTPS_PORT"), falseCorrelationId)
+    }
   }
   logger.LogInfo(fmt.Sprintf("To enforce a timeout during the Shutdown call, using SERVER_SHUTDOWN_TIMEOUT: %v",
-    config.GetServerShutdownTimeout(falseCorrelationId)), falseCorrelationId)
+    config.GetEnv[time.Duration]("SERVER_SHUTDOWN_TIMEOUT")), falseCorrelationId)
   logger.LogInfo("Host OS: " + osu.GetOS(), falseCorrelationId)
   homeDir, err := os.UserHomeDir()
   if err != nil {
@@ -178,8 +181,6 @@ func main() {
   } else {
     buffer.WriteString(homeDir)
   }
-  dataDir := buffer.String() + dataDirName
-  logger.LogInfo("Host OS data directory: " + dataDir, falseCorrelationId)
   numCpus, maxProcs := osu.CpusAvailable()
   logger.LogInfo("Number of Logical CPU cores: " + strconv.Itoa(numCpus), falseCorrelationId)
   logger.LogInfo("Number of OS threads (GOMAXPROCS): " + strconv.Itoa(maxProcs), falseCorrelationId)
@@ -188,7 +189,7 @@ func main() {
   } else {
     logger.LogInfo("Currently logged-in OS user: " + userName, falseCorrelationId)
   }
-  logger.LogInfo("Process' environment variable user: " + config.GetEnvironmentVariableUser(), falseCorrelationId)
+  logger.LogInfo("Process' environment variable user: " + config.GetEnv[string]("USER"), falseCorrelationId)
   //
   if ok, err := osu.IsRoot(); err != nil {
     logger.LogError(fmt.Sprintf("%+v", err), falseCorrelationId)
@@ -197,46 +198,26 @@ func main() {
   } else {
     logger.LogInfo("The current user is not running as root.", falseCorrelationId)
   }
-  //Connection pool.
-  connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s",
-    config.GetPostgresHost(falseCorrelationId), config.GetPostgresPort(), config.GetPostgresAdminUser(),
-    config.GetPostgresAdminPassword(), config.GetPostgresAdminDb(), connect_timeout, sslmode)
-  logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), falseCorrelationId)
-  dbInstance := bank.InitializeBsPool(context.Background(), connString, falseCorrelationId)
+  // logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), falseCorrelationId)
+  dbInstance := bank.InitializeBsPool(context.Background(), falseCorrelationId)
   if dbInstance == nil {
     panic("Call to InitializeBsPool failed.")
   }
   defer dbInstance.Close()
   dbInstance.VerifyConnection(context.Background(), falseCorrelationId)
   //Database.
-  // if config.GetK8s(falseCorrelationId) {  //If using K8s.
-    ok := bank.ExecuteSqlScripts(config.GetPostgresPathToAdminScript(), config.GetPostgresHost(falseCorrelationId),
-          config.GetPostgresDefaultUser(), config.GetPostgresDefaultPassword(), config.GetPostgresDefaultDb(), config.GetPostgresAdminUser(),
-          config.GetPostgresAdminPassword(), config.GetPostgresAdminDb(), sslmode, config.GetPostgresPort(), connect_timeout, falseCorrelationId)
-    if !ok {
-      panic("Call to ExecuteSqlScripts failed.")
-    }
-  // } else {  //If using the terminal.
-  //   ok := bank.ExecuteSqlScripts(config.GetPostgresPathToAdminScript(), config.GetPostgresHost(falseCorrelationId),
-  //         config.GetPostgresDefaultUser(), config.GetPostgresDefaultPassword(), config.GetPostgresDefaultDb(), admin_user,
-  //         admin_password, admin_dbname, sslmode, config.GetPostgresPort(), connect_timeout, falseCorrelationId)
-  //   if !ok {
-  //     panic("Call to ExecuteSqlScripts failed.")
-  //   }
-  // }
+  ok := bank.ExecuteSqlScripts(falseCorrelationId)
+  if !ok {
+    panic("Call to ExecuteSqlScripts failed.")
+  }
   /***
   Compile all templates from all sub-directories into memory.
   Pass the root virtual filesystem into te renderer initialization function.
   ***/
   renderer.InitTemplates(GlobalTemplateFS)
-  if config.GetK8s(falseCorrelationId) {
-    redis_addr = "fin-redis:6379"  //See locals.svc_redis in IaC-app/main.tf.
-  } else {
-    redis_addr = "localhost:6379"
-  }
   //Connect to the Redis. Using a non-nil completely empty context.Context.
   sess.GetRedisClient(&redis.Options{
-    Addr: redis_addr,  //Redis Server address.
+    Addr: config.GetEnv[string]("REDIS_SERVICE"),  //Redis Server address.
     DB: 0,  //Default DB.
     Password: "",  //No password for local development.
     //Assign a custom name to the connection, making debugging easier when running CLIENT LIST on the Redis server.
@@ -274,25 +255,15 @@ func main() {
   ***/
   var wg sync.WaitGroup = sync.WaitGroup{}
   var httpServer *http.Server
-  if config.GetHttp(falseCorrelationId) {
-    if config.GetK8s(falseCorrelationId) {
-      httpServer = makeServer(config.GetHttpPort(falseCorrelationId), makeHandlersS3(makeHandlers()))
+  if config.GetEnv[bool]("HTTP") {
+    if config.GetEnv[bool]("RUNNING_K8S") && config.GetEnv[bool]("S3_STORAGE") {
+      httpServer = makeServer(config.GetEnv[int]("HTTP_PORT"), makeHandlersS3(makeHandlers()))
     } else {
-      httpServer = makeServer(config.GetHttpPort(falseCorrelationId), makeHandlers())
-    }
-  }
-  //https://pkg.go.dev/golang.org/x/crypto/acme/autocert
-  var certMan autocert.Manager
-  if config.GetLetsEncryptCert(falseCorrelationId) {
-    certMan = autocert.Manager{
-      //It always returns true to indicate acceptance of the CA's Terms of Service during account registration.
-      Prompt: autocert.AcceptTOS,
-      HostPolicy: autocert.HostWhitelist("trimino.xyz", "www.trimino.xyz"), //Domain names.
-      Cache: autocert.DirCache(dataDir), //Folder for storing certificates.
+      httpServer = makeServer(config.GetEnv[int]("HTTP_PORT"), makeHandlers())
     }
   }
   //
-  if config.GetHttps(falseCorrelationId) {
+  if !config.GetEnv[bool]("RUNNING_K8S") && config.GetEnv[bool]("HTTPS") {
     wg.Add(1)
     /***
     A channel is a communication mechanism that lets one goroutine send values to another goroutine. Each
@@ -304,40 +275,21 @@ func main() {
     ***/
     //Buffered channel capacity 1; notifier will not block.
     var signalChan2 chan os.Signal = make(chan os.Signal, 1)
-    if config.GetHttp(falseCorrelationId) {
-      if config.GetLetsEncryptCert(falseCorrelationId) {
-        //https://pkg.go.dev/golang.org/x/crypto/acme/autocert#Manager.HTTPHandler
-        httpServer.Handler = certMan.HTTPHandler(nil)
-      } else {
-        httpServer.Handler = makeHttpToHttpsRedirectHandler(config.GetHttpsPort(falseCorrelationId))
-      }
+    if config.GetEnv[bool]("HTTP") {
+      httpServer.Handler = makeHttpToHttpsRedirectHandler(config.GetEnv[int]("HTTPS_PORT"))
     }
     go func() {
       var httpsServer *http.Server = nil
-      if config.GetK8s(falseCorrelationId) {
-        httpsServer = makeServer(config.GetHttpsPort(falseCorrelationId), makeHandlersS3(makeHandlers()))
-      } else {
-        httpsServer = makeServer(config.GetHttpsPort(falseCorrelationId), makeHandlers())
-      }
-      //
-      if config.GetLetsEncryptCert(falseCorrelationId) {
-        httpsServer.TLSConfig = &tls.Config{
-          MinVersion: tls.VersionTLS13,
-          CipherSuites: nil,
-          PreferServerCipherSuites: true,
-          CurvePreferences: []tls.CurveID{
-            tls.CurveP256,
-            tls.X25519,
-          },
-          GetCertificate: certMan.GetCertificate,
-        }
-      } else {
-        httpsServer.TLSConfig = makeTlsConfig()
-      }
+      httpsServer = makeServer(config.GetEnv[int]("HTTPS_PORT"), makeHandlers())
       go waitForServer(httpsServer, signalChan2, &wg)
       logger.LogInfo("Starting the server at port " + httpsServer.Addr + "...", falseCorrelationId)
-      //Because the paths of the key and cert were set in the TLSConfig field, set the certFile and
-      //keyFile arguments to empty strings.
+      tlsCfg, tlsErr := NewSelfSignedTLSConfig()
+      if tlsErr != nil {
+        logger.LogError(fmt.Sprintf("Failed to generate self-signed TLS config: %v", tlsErr), falseCorrelationId)
+        return
+      }
+      httpsServer.TLSConfig = tlsCfg
+      //Because the paths of the key and cert were set in the TLSConfig field, set the certFile and keyFile arguments to empty strings.
       err := (*httpsServer).ListenAndServeTLS("", "")
       if errors.Is(err, http.ErrServerClosed) {
         logger.LogInfo("Server has been closed at port " + httpsServer.Addr, falseCorrelationId)
@@ -348,7 +300,7 @@ func main() {
     }()
   }
   //
-  if config.GetHttp(falseCorrelationId) {
+  if config.GetEnv[bool]("HTTP") {
     wg.Add(1)
     signalChan1 := make(chan os.Signal, 1)
     /***
@@ -460,7 +412,7 @@ func makeHandlers() *handlers {
     res.WriteHeader(http.StatusOK)
     ck := middlewares.MwContextKey{}
     correlationId, _ := ck.GetCorrelationId(req.Context())
-    if !config.GetPreventProbesOutput(correlationId) {
+    if !config.GetEnv[bool]("PREVENT_PROBES_OUTPUT") {
       startTime := time.Now()
       logger.LogInfo(fmt.Sprintf("Readiness probe. Request took %vms", time.Since(startTime).Microseconds()), correlationId)
     }
@@ -468,7 +420,7 @@ func makeHandlers() *handlers {
   h.mux["/liveness"] = func (res http.ResponseWriter, req *http.Request) {
     ck := middlewares.MwContextKey{}
     correlationId, _ := ck.GetCorrelationId(req.Context())
-    prevent_probes := !config.GetPreventProbesOutput(correlationId)
+    prevent_probes := !config.GetEnv[bool]("PREVENT_PROBES_OUTPUT")
     if prevent_probes {
       startTime := time.Now()
       logger.LogInfo("Created correlationId at " + startTime.UTC().Format(time.RFC3339Nano), correlationId)
@@ -560,7 +512,7 @@ func makeHandlers() *handlers {
   h.mux["/fin/simpleinterest/bankers"] = wfsib.SimpleInterestBankersPages
   h.mux["/fin/simpleinterest/ordinary"] = wfsio.SimpleInterestOrdinaryPages
   h.mux["/fin/miscellaneous"] = wfmisc.MiscellaneousPages
-  if config.GetPprof(falseCorrelationId) {
+  if config.GetEnv[bool]("PPROF") {
     h.mux["/debug/pprof/"] = pprof.Index
     h.mux["/debug/pprof/heap"] = pprof.Handler("heap").ServeHTTP
     h.mux["/debug/pprof/block"] = pprof.Handler("block").ServeHTTP
@@ -630,74 +582,6 @@ func makeHttpToHttpsRedirectHandler(port int) *handlers {
   return h
 }
 
-// ////////////
-func makeTlsConfig() *tls.Config {
-
-  // see Certificate structure at
-  // http://golang.org/pkg/crypto/x509/#Certificate
-  // see http://golang.org/pkg/crypto/x509/#KeyUsage
-
-  //Addr:      ":4443",
-  //server would listen on IP address 0.0.0.0 and TCP port 4443.
-
-  rootCert, rootCertPEM, rootPrivKey := security.GenRootCA()
-  _, serverCertPEM, serverPrivKeyPEM := security.GenServerCert(rootCert, rootPrivKey)
-
-  // fmt.Println(string(serverCertPEM))
-  // fmt.Println(string(serverPrivKeyPEM))
-
-  //Generate the key/pair for the server.
-  serverTlsCert, err := tls.X509KeyPair(serverCertPEM, serverPrivKeyPEM)
-  if err != nil {
-    panic("Failed to generate X509KeyPair for the server." + err.Error())
-  }
-
-  // fmt.Println(string(serverTlsCert.Certificate[0]))
-
-  rootCAs := security.SystemCertPool()
-  if ok := rootCAs.AppendCertsFromPEM(rootCertPEM); !ok {
-    panic("Failed to append CA's certificate.")
-  }
-  tlsConfig := &tls.Config{
-    MinVersion: tls.VersionTLS13,
-    /***
-    When using version 1.3 this isn't configurable. Because you want to use the most up to date
-    version, keep it empty, which results in a default list of ciphersuites to be used with a
-    preference order based on hardware performance.
-    ***/
-    CipherSuites: nil,
-    /***
-    Control the server's preferred ciphersuite to use as provided by the CipherSuites. When
-    false, it will select the client's preferred ciphersuite. Setting this will ensure that safer
-    and faster ciphersuites are used.
-    ***/
-    PreferServerCipherSuites: true,
-    /***
-    CurvePreferences contains the elliptic curves that will be used in an ECDHE handshake;
-    however, without tls.CurveP384 because a client using tls.CurveP384 would cause up to a
-    second of CPU to be consumed on the server.
-    ***/
-    CurvePreferences: []tls.CurveID{
-      tls.CurveP521,
-      // tls.CurveP384,
-      tls.CurveP256,
-    },
-    Certificates: []tls.Certificate{serverTlsCert},
-    RootCAs: rootCAs,
-    // InsecureSkipVerify: true,
-  }
-  return tlsConfig
-}
-
-func Timeout(res http.ResponseWriter, req *http.Request) {
-  //	time.Sleep(5 * time.Second)
-  //	fmt.Println("My func Println")
-  //
-  // res.Write().Write("My func!\n")
-}
-
-//////////////////////////
-
 func waitForServer(server *http.Server, signalChan chan os.Signal, wg *sync.WaitGroup) {
   logger.LogInfo("Waiting for notification to shut down the server at " + server.Addr + "...", falseCorrelationId)
   /***
@@ -705,17 +589,19 @@ func waitForServer(server *http.Server, signalChan chan os.Signal, wg *sync.Wait
   delivers them over one or more registered channels.
   https://pkg.go.dev/os/signal#hdr-Default_behavior_of_signals_in_Go_programs
   ***/
-  signal.Notify(signalChan,
+  signal.Notify(
+    signalChan,
     syscall.SIGINT, //Ctrl-C
     syscall.SIGTERM, //Kubernetes sends a SIGTERM.
   )
-  <- signalChan //Waiting for the signal; signal is discarded.
-  ctx, cancel := context.WithTimeout(context.Background(), config.GetServerShutdownTimeout(falseCorrelationId))
+  <- signalChan  //Waiting for the signal; signal is discarded.
+  ctx, cancel := context.WithTimeout(context.Background(), config.GetEnv[time.Duration]("SERVER_SHUTDOWN_TIMEOUT"))
   defer func() {
     //Extra handling goes here...
     close(signalChan)
     //Calling cancel() releases the resources associated with the context.
     cancel()
+    //wg.Done() decrements the sync.WaitGroup counter by one.
     wg.Done() //Shutdown is done; let the main goroutine terminate.
   }()
   //https://pkg.go.dev/net/http#Server.Shutdown
@@ -731,7 +617,7 @@ func makeServer(port int, h *handlers) *http.Server {
     By not specifying an IP address before the colon, the server will listen on every IP address
     associated with the computer, and it will listen on port PORT.
     ***/
-    Addr: config.GetServer() + ":" + strconv.Itoa(port),
+    Addr: config.GetEnv[string]("APP_HOST") + ":" + strconv.Itoa(port),
     /***
     Set timeouts so that a slow or malicious client doesn't hold resources forever.
 
@@ -794,4 +680,56 @@ func makeServer(port int, h *handlers) *http.Server {
     TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler), 0),
   }
   return server
+}
+
+/***
+NewSelfSignedTLSConfig generates an in-memory self-signed TLS certificate valid for localhost and 127.0.0.1 for local terminal
+testing.
+
+What remote error: tls: unknown certificate Means
+* remote error comes from the client (your browser or curl), not a bug in your Go server.
+* When your browser connects to https://localhost:8443, it receives your in-memory self-signed certificate, sees that it isn't
+  signed by a public/trusted Certificate Authority, and sends a TLS alert (unknown certificate) back to Go before showing you
+  the security warning screen.
+
+How to Proceed During Local Testing
+1. In your browser:
+   * Click 'Advanced --> Proceed to localhost (unsafe)' (or type 'thisisunsafe' anywhere on the Chrome/Edge warning page).
+   * Once accepted, your browser caches the exception for that session and your app loads over HTTPS with 'r.TLS != nil' active.
+2. In curl:
+   * Pass -k (--insecure) to skip CA verification:
+      curl -k https://localhost:8443
+***/
+func NewSelfSignedTLSConfig() (*tls.Config, error) {
+  priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+  if err != nil {
+    return nil, fmt.Errorf("Generate key: %w", err)
+  }
+  serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+  serialNumber, err := rand.Int(rand.Reader, serialLimit)
+  if err != nil {
+    return nil, fmt.Errorf("Generate serial: %w", err)
+  }
+  tmpl := x509.Certificate{
+    SerialNumber: serialNumber,
+    Subject: pkix.Name{CommonName: "localhost"},
+    NotBefore: time.Now().Add(-1 * time.Hour),
+    NotAfter: time.Now().Add(365 * 24 * time.Hour),
+    KeyUsage: x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+    ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+    DNSNames: []string{"localhost"},
+    IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+  }
+  derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+  if err != nil {
+    return nil, fmt.Errorf("Create certificate: %w", err)
+  }
+  cert := tls.Certificate{
+    Certificate: [][]byte{derBytes},
+    PrivateKey: priv,
+  }
+  return &tls.Config{
+      Certificates: []tls.Certificate{cert},
+      MinVersion: tls.VersionTLS12,
+    }, nil
 }
