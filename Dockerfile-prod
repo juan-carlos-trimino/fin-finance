@@ -80,7 +80,9 @@ COPY --from=builder /goapp/postgres-utilities/ /postgres-utilities/
 # It can be overridden in K8s. While EXPOSE indicates which ports the container expects to use internally, it doesn't automatically
 # publish those ports to the host network. K8s, through its service definition, controls which ports are actually exposed and how
 # they are mapped to the host.
-EXPOSE 8080/tcp 8443/tcp
+# EXPOSE 8080/tcp 8443/tcp
+# Traefik terminates HTTPS and forwards requests to the Go pods over plain HTTP (8080).
+EXPOSE 8080/tcp
 
 # Run as non-root numeric UID:GID 1100:1100 so the container does not require /etc/passwd in FROM scratch (matching the UID/GID
 # configured in Terraform). Because Docker's USER instruction only sets the process UID/GID and does not populate $USER, explicitly
