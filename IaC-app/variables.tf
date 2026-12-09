@@ -131,18 +131,6 @@ variable k8s_crds {  # CustomResourceDefinitions
   default = false
 }
 
-variable empty_dir {
-  type = bool
-  description = "Deployment type: empty-dir."
-  default = false
-}
-
-variable persistent_disk {
-  type = bool
-  description = "Deployment type: persistent disk."
-  default = false
-}
-
 variable db_postgres {
   type = bool
   default = false

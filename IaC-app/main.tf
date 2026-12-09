@@ -10,8 +10,6 @@ locals {
   tls_options = "tlsoptions"
   # If var.k8s_crds=true, we are running Phase 1 (creating the CRDs).
   create_traefik_resources = var.reverse_proxy && !var.k8s_crds
-  create_app_persistent = var.persistent_disk && !var.k8s_crds
-  create_app_empty = var.empty_dir && !var.k8s_crds
   create_postgres = var.db_postgres && !var.k8s_crds
   ##################
   # Ingress Routes #
@@ -28,34 +26,25 @@ locals {
   middleware_dashboard_basic_auth = "fin-mw-dashboard-basic-auth"
   middleware_security_headers = "fin-mw-security-headers"
   middleware_redirect_https = "fin-mw-redirect-https"
-  ####################
-  # Name of Services #
-  ####################
-  deployment_finances = "fin-finances"
-  redis_deployment = "fin-redis"
-  service_name_finances = "fin-finances"
-  svc_gateway = "fin-gateway"
-  svc_error_page = "fin-error-page"
-  svc_traefik = "fin-traefik"
-  svc_redis = "fin-redis"
-  svc_redis_statefulset = "fin-redis-headless"
-  svc_postgres_master = "fin-postgres-master-headless"
-  svc_postgres_replica = "fin-postgres-replica-headless"
-  statefulset_postgres_master = "fin-postgres-master"
-  redis_statefulset = "fin-redis-statefulset"
-  statefulset_postgres_replica = "fin-postgres-replica"
-  job_postgres_sql = "fin-postgres-sql-job"
-  job_postgres_pvc = "fin-postgres-consume-pvc-job"
-  cronjob_postgres_backup = "fin-postgres-cronjob-backup"
   ############
   # Services #
   ############
-  # DNS translates hostnames to IP addresses; the container name is the hostname. When using Docker
-  # and Docker Compose, DNS works automatically.
-  # In K8s, a service makes the deployment accessible by other containers via DNS.
-  # FQDN: service-name.namespace.svc.cluster.local
-  svc_dns_error_page = "${local.svc_error_page}.${local.namespace}${var.cluster_domain_suffix}"
-  svc_dns_finances = "${local.deployment_finances}.${local.namespace}${var.cluster_domain_suffix}"
+  finances_deployment = "fin-finances"
+  postgres_master_statefulset = "fin-postgres-master"
+  postgres_replica_statefulset = "fin-postgres-replica"
+  redis_deployment = "fin-redis"
+  redis_statefulset = "fin-redis-statefulset"
+  svc_error_page = "fin-error-page"
+  svc_finances = "fin-finances"
+  svc_gateway = "fin-gateway"
+  svc_postgres_master = "fin-postgres-master-headless"
+  svc_postgres_replica = "fin-postgres-replica-headless"
+  svc_redis = "fin-redis"
+  svc_redis_statefulset = "fin-redis-headless"
+  svc_traefik = "fin-traefik"
+  job_postgres_sql = "fin-postgres-sql-job"
+  job_postgres_pvc = "fin-postgres-consume-pvc-job"
+  cronjob_postgres_backup = "fin-postgres-cronjob-backup"
 }
 
 ###################################################################################################
@@ -157,7 +146,7 @@ module "ingress-route" {
   middleware_gateway_basic_auth = local.middleware_gateway_basic_auth
   middleware_dashboard_basic_auth = local.middleware_dashboard_basic_auth
   middleware_security_headers = local.middleware_security_headers
-  svc_finances = local.deployment_finances
+  svc_finances = local.finances_deployment
   secret_name = local.traefik_secret_cert_name
   issuer_name = local.issuer_name
   # host_name = "169.46.98.220.nip.io"
@@ -212,31 +201,28 @@ module "certificate" {
 # Application                                                                                     #
 ###################################################################################################
 /***
-Deployments can utilize Persistent Volumes (PVs) and Persistent Volume Claims (PVCs) for storage,
-but when a Deployment uses a PVC, all replicas manage by the Deployment share the same PVC. This
-requires the underlying storage to support ReadWriteMany (RWX). In RWX, the volume can be
-concurrently mounted to any of the nodes in the cluster with read-write access for any pod. If the
-stateless application requires read-only volumes, then the underlying storage needs to support
-ReadOnlyMany (ROX); ROX is similar to RWX, but it only supports read-only access for any pod.
+Deployments can utilize Persistent Volumes (PVs) and Persistent Volume Claims (PVCs) for storage, but when a Deployment uses a
+PVC, all replicas manage by the Deployment share the same PVC. This requires the underlying storage to support ReadWriteMany
+(RWX). In RWX, the volume can be concurrently mounted to any of the nodes in the cluster with read-write access for any pod. If
+the stateless application requires read-only volumes, then the underlying storage needs to support ReadOnlyMany (ROX); ROX is
+similar to RWX, but it only supports read-only access for any pod.
 
 Warning:
-Since the underlying storage does not support RWX, I am using the ReadWriteOnce (RWO) access mode.
-In this access mode, the volume can be mounted as read-write by a single node, but it allows
-multiple pods to access (read-write) that volume when the pods are running on the same node.
+Since the underlying storage does not support RWX, I am using the ReadWriteOnce (RWO) access mode. In this access mode, the
+volume can be mounted as read-write by a single node, but it allows multiple pods to access (read-write) that volume when the
+pods are running on the same node.
 
 *** DEPLOYMENTS WITH ONE OR MULTIPLE REPLICAS WILL NOT WORK USING RWO ***
 
-If the deployment has only one replica, the failure manifests itself the minute the pod is assigned
-to another node. When this occurs, the pod in the new node will try to create a new volume, but the
-new volume will use the same name as the volume in the first node; hence, K8s will fail while
-creating the container.
+If the deployment has only one replica, the failure manifests itself the minute the pod is assigned to another node. When this
+occurs, the pod in the new node will try to create a new volume, but the new volume will use the same name as the volume in the
+first node; hence, K8s will fail while creating the container.
 
-If the deployment has multiple replicas, the failure manifests itself the minute one of the
-replicas is assigned to a second node during deployment. In this case, the application will not be
-deployed, but the issue is the same as with the single replica.
+If the deployment has multiple replicas, the failure manifests itself the minute one of the replicas is assigned to a second node
+during deployment. In this case, the application will not be deployed; the issue is the same as with the single replica.
 ***/
-module "fin-finances-persistent" {
-  count = local.create_app_persistent ? 1 : 0
+module "fin-finances" {  # Using emptyDir.
+  count = !var.k8s_crds ? 1 : 0
   depends_on = [
     module.fin-PostgresMaster,
     module.fin-Redis
@@ -250,316 +236,10 @@ module "fin-finances-persistent" {
   cr_login_server = local.cr_login_server
   cr_password = var.cr_password
   cr_username = var.cr_username
-  deployment_name = local.deployment_finances
-  image_tag = var.build_image == true ? "" : "${var.cr_username}/${local.deployment_finances}:${var.app_version}"
+  deployment_name = local.finances_deployment
+  image_tag = var.build_image == true ? "" : "${var.cr_username}/${local.finances_deployment}:${var.app_version}"
   labels = {
     "aff-finances" = "running"
-    "app" = var.app_name
-  }
-  namespace = local.namespace
-  replicas = 1
-  strategy = {
-    type = "RollingUpdate"
-    max_surge = 1
-    max_unavailable = 0
-  }
-  #######
-  # Pod #
-  #######
-  pod = {
-    container = [{
-      name = local.deployment_finances
-      affinity = {
-        pod_anti_affinity = {
-          required_during_scheduling_ignored_during_execution = [{
-            topology_key = "kubernetes.io/hostname"
-            label_selector = {
-              # Tell K8s to avoid scheduling a replica in a node where there is already a replica with
-              # the label "aff-finances: running".
-              match_expressions = [{
-                "key" = "aff-finances"
-                "operator" = "In"
-                "values" = ["running"]
-              }]
-            }
-          }]
-        }
-      }
-      # Configure environment variables specific to the app.
-      env = {
-        PPROF = var.pprof
-        K8S = true
-        HTTP_PORT = "8080"
-        SVC_NAME = local.service_name_finances
-        APP_NAME_VER = "${var.app_name} ${var.app_version}"
-        MAX_RETRIES = 3
-      }
-      # *** s3 storage ***
-      # env_secret = [{
-      #   env_name = "AWS_SECRET_ACCESS_KEY"
-      #   secret_name = "${local.deployment_finances}-s3-storage"
-      #   secret_key = "aws_secret_access_key"
-      # },
-      # {
-      #   env_name = "OBJ_STORAGE_NS"
-      #   secret_name = "${local.deployment_finances}-s3-storage"
-      #   secret_key = "obj_storage_ns"
-      # },
-      # {
-      #   env_name = "AWS_REGION"
-      #   secret_name = "${local.deployment_finances}-s3-storage"
-      #   secret_key = "region"
-      # },
-      # {
-      #   env_name = "AWS_ACCESS_KEY_ID"
-      #   secret_name = "${local.deployment_finances}-s3-storage"
-      #   secret_key = "aws_access_key_id"
-      # }]
-      # *** s3 storage ***
-      # You should always define a liveness probe. Keep probes light.
-      liveness_probe = [{
-        initial_delay_seconds = 5
-        period_seconds = 20
-        timeout_seconds = 1
-        # Don't bother implementing retry loops; K8s will retry the probe.
-        failure_threshold = 1
-        success_threshold = 1
-        http_get = [{
-          path = "/liveness"
-          port = 8080
-          scheme = "HTTP"
-        }]
-        # tcp_socket = {
-        #   port = 8080
-        # }
-        # exec = {
-        #   command = [
-        #     "/bin/sh",
-        #     "-c",
-        #     "ls -al /wsf_data_dir"
-        # ]}
-      }]
-      # You should always define a readiness probe, even if it's as simple as sending an HTTP
-      # request to the base URL.
-      readiness_probe = [{
-        # Always remember to set an initial delay to account for your app's startup time.
-        initial_delay_seconds = 2
-        period_seconds = 25
-        timeout_seconds = 1
-        failure_threshold = 3
-        success_threshold = 1
-        http_get = [{
-          path = "/readiness"
-          port = 8080
-          scheme = "HTTP"
-        }]
-        # tcp_socket = {
-        #   port = 8088
-        # }
-        # exec = {
-        #   command = [
-        #     "/bin/sh",
-        #     "-c",
-        #     "ls -al /wsf_data_dir"
-        # ]}
-      }]
-      # Limits and requests for CPU resources are measured in millicores. If the container needs
-      # one full core to run, use the value '1000m.' If the container only needs 1/4 of a core,
-      # use the value of '250m.'
-      resources = {  # QoS - Guaranteed
-        limits_cpu = "300m"
-        limits_memory = "300Mi"
-      }
-      security_context = {
-        allow_privilege_escalation = false
-        privileged = false
-        read_only_root_filesystem = true
-      }
-      volume_mounts = [{
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
-        read_only = false
-      }]
-    }]
-
-
-    init_container = [{
-      name              = "wait-for-dependencies"
-      image             = var.busybox
-      image_pull_policy = "IfNotPresent"
-      command           = ["/bin/sh", "-c"]
-      args = [
-        <<-EOT
-        until nc -z ${local.svc_redis} 6379; do
-          echo "Waiting for Redis (${local.svc_redis}:6379)..."
-          sleep 2
-        done
-        until nc -z ${local.svc_postgres_master} 5432; do
-          echo "Waiting for Postgres (${local.svc_postgres_master}:5432)..."
-          sleep 2
-        done
-        echo "Redis and Postgres are ready!"
-        EOT
-      ]
-      security_context = {
-        allow_privilege_escalation = false
-        privileged                 = false
-        read_only_root_filesystem  = true
-        run_as_non_root            = true
-        run_as_user                = 1000
-      }
-    }]
-
-    # See empty_dir.
-    labels = {
-      "app" = var.app_name
-    }
-    # Ensure that the non-root user running the container has the necessary group permissions to
-    # access files in mounted volumes.
-    security_context = {
-      fs_group = 1100
-      run_as_non_root = true
-      run_as_user = 1100
-      run_as_group = 1100
-    }
-    volume_pv = [{
-      name = "wsf"
-      claim_name = "${var.app_name}-pvc"
-    }]
-  }
-  #############
-  # Resources #
-  #############
-  persistent_volume_claims = [{
-    name = "${var.app_name}-pvc"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-    }
-    volume_mode = "Filesystem"
-    access_modes = ["ReadWriteOnce"]
-    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
-    # for less than 50GB, the request is rounded up to 50GB.
-    storage_size = "50Gi"
-    storage_class_name = "oci-bv"
-  }]
-  role = {
-    name = "${local.deployment_finances}-role"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-    }
-    annotations = {}
-    rules = [{
-      # It provides read-only access to information without allowing modification.
-      api_groups = [""]
-      resources = ["pods", "configmaps"]
-      verbs = ["get", "watch", "list"]
-    }]
-  }
-  role_binding = {
-    name = "${local.deployment_finances}-role-binding"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-    }
-    annotations = {}
-    role_ref = {
-      kind = "Role"
-      name = "${local.deployment_finances}-role"
-      api_group = "rbac.authorization.k8s.io"
-    }
-    subjects = [{
-      kind = "ServiceAccount"
-      name = "${local.deployment_finances}-service-account"
-      namespace = local.namespace
-    }]
-  }
-  # https://kubernetes.io/docs/concepts/configuration/secret/
-  # If the order of Secrets changes, the Deployment must be changed accordingly. See
-  # spec.image_pull_secrets.
-  secrets = [{
-    name = "${local.deployment_finances}-registry-credentials"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-    }
-    # Plain-text data.
-    data = {
-      ".dockerconfigjson" = jsonencode({
-        auths = {
-          "${local.cr_login_server}" = {
-            auth = base64encode("${var.cr_username}:${var.cr_password}")
-          }
-        }
-      })
-    }
-    type = "kubernetes.io/dockerconfigjson"
-  },
-    # *** s3 storage ***
-    # {
-    #   name = "${local.deployment_finances}-s3-storage"
-    #   data = {
-    #     obj_storage_ns = var.obj_storage_ns
-    #     region = var.region
-    #     aws_access_key_id = var.aws_access_key_id
-    #     aws_secret_access_key = var.aws_secret_access_key
-    #   }
-    #   type = "Opaque"
-    # }
-    # *** s3 storage ***
-  ]
-  service = {
-    name = local.service_name_finances
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-    }
-    ports = [{
-      name = "ports"
-      service_port = 80
-      target_port = 8080
-      protocol = "TCP"
-    }]
-    type = "ClusterIP"
-  }
-  service_account = {
-    name = "${local.deployment_finances}-service-account"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-    }
-    annotations = {}
-    automount_service_account_token = false
-    secrets = [{
-      name = "${local.deployment_finances}-registry-credentials"
-    },
-    # {
-    #   name = "${local.deployment_finances}-s3-storage"
-    # }
-    ]
-  }
-}
-
-module "fin-finances-empty" {  # Using emptyDir.
-  count = local.create_app_empty ? 1 : 0
-  depends_on = [
-    module.fin-PostgresMaster,
-    module.fin-Redis
-  ]
-  # Specify the location of the module, which contains the file main.tf.
-  source = "./modules/deployment"
-  dir_path = ".."
-  #
-  app_version = var.app_version
-  build_image = var.build_image
-  cr_login_server = local.cr_login_server
-  cr_password = var.cr_password
-  cr_username = var.cr_username
-  deployment_name = local.deployment_finances
-  image_tag = var.build_image == true ? "" : "${var.cr_username}/${local.deployment_finances}:${var.app_version}"
-  labels = {
-    "finances" = "running"
     "app" = var.app_name
   }
   namespace = local.namespace
@@ -575,13 +255,12 @@ module "fin-finances-empty" {  # Using emptyDir.
   pod = {
     affinity = {
       pod_anti_affinity = {
-        required_during_scheduling_ignored_during_execution = [{
+        preferred_during_scheduling_ignored_during_execution = [{
           topology_key = "kubernetes.io/hostname"
           label_selector = {
-            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with
-            # the label "finances: running".
+            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label "aff-finances: running".
             match_expressions = [{
-              "key" = "finances"
+              "key" = "aff-finances"
               "operator" = "In"
               "values" = ["running"]
             }]
@@ -590,19 +269,27 @@ module "fin-finances-empty" {  # Using emptyDir.
       }
     }
     container = [{
-      name = local.deployment_finances
+      name = local.finances_deployment
       # Configure environment variables specific to the app.
       env = {
         APP_NAME_VER = "${var.app_name} ${var.app_version}"
         APP_HOST = var.app_host
-        HTTP_PORT = "8080"
+        RUNNING_K8S = true
+        HTTP_PORT = tostring(var.app_host_port)
         PGPORT = tostring(var.postgres_port)
-        K8S = true
-        PPROF = var.pprof
-        PREVENT_PROBES_OUTPUT = false
-        SVC_NAME = local.service_name_finances
-        MAX_RETRIES = 3
+        PPROF = tostring(var.pprof)
+        PREVENT_PROBES_OUTPUT = tostring(var.prevent_probes_output)
+        S3_STORAGE = tostring(var.s3_storage)
+        POSTGRES_CONNECT_TIMEOUT = var.postgres_connect_timeout
+        # Identifies the Go app in pg_stat_activity when debugging active connections.
+        POSTGRES_APP_NAME = var.app_name
       }
+
+
+
+
+
+      
       env_from_secrets = [
         "postgres-secret"
       ]
@@ -626,11 +313,10 @@ module "fin-finances-empty" {  # Using emptyDir.
         #   command = [
         #     "/scripts/health/health-check.sh",
         #     "localhost:8080/liveness",
-        #     "/wsf_data_dir/health-logs/probes.log"
+        #     "/findata/health-logs/probes.log"
         # ]}
       }]
-      # You should always define a readiness probe, even if it's as simple as sending an HTTP
-      # request to the base URL.
+      # You should always define a readiness probe, even if it's as simple as sending an HTTP request to the base URL.
       readiness_probe = [{
         # Always remember to set an initial delay to account for your app's startup time.
         initial_delay_seconds = 5
@@ -650,12 +336,11 @@ module "fin-finances-empty" {  # Using emptyDir.
         #   command = [
         #     "/scripts/health/health-check.sh",
         #     "localhost:8080/readiness",
-        #     "/wsf_data_dir/health-logs/probes.log"
+        #     "/findata/health-logs/probes.log"
         # ]}
       }]
-      # Limits and requests for CPU resources are measured in millicores. If the container needs
-      # one full core to run, use the value '1000m.' If the container only needs 1/4 of a core,
-      # use the value of '250m.'
+      # Limits and requests for CPU resources are measured in millicores. If the container needs one full core to run, use the
+      # value '1000m.' If the container only needs 1/4 of a core, use the value of '250m'.
       resources = {  # QoS - Guaranteed
         limits_cpu = "300m"
         limits_memory = "300Mi"
@@ -666,8 +351,8 @@ module "fin-finances-empty" {  # Using emptyDir.
         read_only_root_filesystem = true
       }
       volume_mounts = [{
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
+        name = "findata"
+        mount_path = "/findata"
         read_only = false
       }, {
         name = "script-volume"
@@ -677,12 +362,12 @@ module "fin-finances-empty" {  # Using emptyDir.
     }]
     # See empty_dir.
     init_container = [{
-      name = "init-finances-emptydir"
+      name = "init-finances"
       args = ["-c",
         <<-EOT
-        mkdir -p /wsf_data_dir/health-logs
-        touch /wsf_data_dir/health-logs/probes.log
-        chown -v -R 1100:1100 /wsf_data_dir && chmod -v -R 750 /wsf_data_dir
+        mkdir -p /findata/health-logs
+        touch /findata/health-logs/probes.log
+        chown -v -R 1100:1100 /findata && chmod -v -R 750 /findata
         EOT
       ]
       command = ["/bin/sh"]
@@ -696,8 +381,8 @@ module "fin-finances-empty" {  # Using emptyDir.
         privileged = false
       }
       volume_mounts = [{
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
+        name = "findata"
+        mount_path = "/findata"
         read_only = false
       }]
     }, {
@@ -740,12 +425,12 @@ module "fin-finances-empty" {  # Using emptyDir.
     }
     volume_config_map = [{
       name = "script-volume"
-      config_map_name = "${local.deployment_finances}-script-files"
+      config_map_name = "${local.finances_deployment}-script-files"
       default_mode = "0550"
     }]
     # When using the emptyDir{}, the init_container is required.
     volume_empty_dir = [{
-      name = "wsf"
+      name = "findata"
     }]
   }
   #############
@@ -753,7 +438,7 @@ module "fin-finances-empty" {  # Using emptyDir.
   #############
   config_map = [{
     # Same as volume.volume_config_map.config_map_name.name.
-    name = "${local.deployment_finances}-script-files"
+    name = "${local.finances_deployment}-script-files"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -763,7 +448,7 @@ module "fin-finances-empty" {  # Using emptyDir.
     }
   }]
   role = {
-    name = "${local.deployment_finances}-role"
+    name = "${local.finances_deployment}-role"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -777,7 +462,7 @@ module "fin-finances-empty" {  # Using emptyDir.
     }]
   }
   role_binding = {
-    name = "${local.deployment_finances}-role-binding"
+    name = "${local.finances_deployment}-role-binding"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -785,18 +470,18 @@ module "fin-finances-empty" {  # Using emptyDir.
     annotations = {}
     role_ref = {
       kind = "Role"
-      name = "${local.deployment_finances}-role"
+      name = "${local.finances_deployment}-role"
       api_group = "rbac.authorization.k8s.io"
     }
     subjects = [{
       kind = "ServiceAccount"
-      name = "${local.deployment_finances}-service-account"
+      name = "${local.finances_deployment}-service-account"
       namespace = local.namespace
     }]
   }
   # https://kubernetes.io/docs/concepts/configuration/secret/
   secrets = [{
-    name = "${local.deployment_finances}-registry-credentials"
+    name = "${local.finances_deployment}-registry-credentials"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -824,12 +509,18 @@ module "fin-finances-empty" {  # Using emptyDir.
       POSTGRES_USER = var.postgres_user
       POSTGRES_PASSWORD = var.postgres_password
       POSTGRES_PATH_ADMIN_SCRIPT = var.postgres_path_admin_scripts
+      POSTGRES_ADMIN_USER = var.postgres_admin_user
+      POSTGRES_ADMIN_PASSWORD = var.postgres_admin_user
+      POSTGRES_ADMIN_DB = var.postgres_admin_db
+      POSTGRES_SERVICE = local.svc_postgres_master
+      POSTGRES_SSLMODE = var.postgres_sslmode
+      REDIS_SERVICE = "${local.svc_redis}:6379"
     }
     type = "Opaque"
     immutable = true
   }]
   service = {
-    name = local.service_name_finances
+    name = local.svc_finances
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -843,7 +534,7 @@ module "fin-finances-empty" {  # Using emptyDir.
     type = "ClusterIP"
   }
   service_account = {
-    name = "${local.deployment_finances}-service-account"
+    name = "${local.finances_deployment}-service-account"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -851,7 +542,7 @@ module "fin-finances-empty" {  # Using emptyDir.
     annotations = {}
     automount_service_account_token = false
     secrets = [{
-      name = "${local.deployment_finances}-registry-credentials"
+      name = "${local.finances_deployment}-registry-credentials"
     }]
   }
 }
@@ -868,7 +559,7 @@ module "fin-PostgresMaster" {
   }
   namespace = local.namespace
   replicas = 1
-  statefulset_name = local.statefulset_postgres_master
+  statefulset_name = local.postgres_master_statefulset
   update_strategy = {
     type = "RollingUpdate"
   }
@@ -877,7 +568,7 @@ module "fin-PostgresMaster" {
   #######
   pod = {
     container = [{
-      name = "${local.statefulset_postgres_master}-container"
+      name = "${local.postgres_master_statefulset}-container"
       /***
       "-c": This is the first argument. It's typically used in conjunction with a shell command
       (like /bin/sh or /bin/bash) to indicate that the following string should be interpreted as a
@@ -899,7 +590,7 @@ module "fin-PostgresMaster" {
         field_path = "status.podIP"
       }]
       env_from_secrets = [
-        "${local.statefulset_postgres_master}-secret"
+        "${local.postgres_master_statefulset}-secret"
       ]
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
@@ -1031,7 +722,7 @@ module "fin-PostgresMaster" {
         STANDBY_MODE = "off"
       }
       env_from_secrets = [
-        "${local.statefulset_postgres_master}-secret"
+        "${local.postgres_master_statefulset}-secret"
       ]
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
@@ -1079,7 +770,7 @@ module "fin-PostgresMaster" {
     }
     volume_config_map = [{
       name = "config-volume"
-      config_map_name = "${local.statefulset_postgres_master}-conf-files"
+      config_map_name = "${local.postgres_master_statefulset}-conf-files"
       default_mode = "0550"
       items = [{
         key = "pg_hba.conf"
@@ -1093,7 +784,7 @@ module "fin-PostgresMaster" {
       }]
     }, {
       name = "readonly-initdb-volume"
-      config_map_name = "${local.statefulset_postgres_master}-script-files"
+      config_map_name = "${local.postgres_master_statefulset}-script-files"
       default_mode = "0550"
     }]
     volume_empty_dir = [{
@@ -1122,7 +813,7 @@ module "fin-PostgresMaster" {
   }]
   config_map = [{
     # Same as volume_config_map.config_map_name.
-    name = "${local.statefulset_postgres_master}-conf-files"
+    name = "${local.postgres_master_statefulset}-conf-files"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -1137,7 +828,7 @@ module "fin-PostgresMaster" {
     }
   }, {
     # Same as volume.volume_config_map.config_map_name.name.
-    name = "${local.statefulset_postgres_master}-script-files"
+    name = "${local.postgres_master_statefulset}-script-files"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -1149,7 +840,7 @@ module "fin-PostgresMaster" {
     }
   }#, { jct
     # Same as volume.volume_config_map.config_map_name.name.
-    # name = "${local.statefulset_postgres_master}-sql-files"
+    # name = "${local.postgres_master_statefulset}-sql-files"
     # namespace = local.namespace
     # labels = {
     #   "app" = var.app_name
@@ -1195,7 +886,7 @@ module "fin-PostgresMaster" {
   #       PGPORT = var.postgres_port
   #     }
   #     env_from_secrets = [
-  #       "${local.statefulset_postgres_master}-secret"
+  #       "${local.postgres_master_statefulset}-secret"
   #     ]
   #     security_context = {
   #       allow_privilege_escalation = false
@@ -1226,11 +917,11 @@ module "fin-PostgresMaster" {
   #   }
   #   volume_config_map = [{
   #     name = "sql-volume"
-  #     config_map_name = "${local.statefulset_postgres_master}-sql-files"
+  #     config_map_name = "${local.postgres_master_statefulset}-sql-files"
   #     default_mode = "0550"
   #   }, {
   #     name = "script-volume"
-  #     config_map_name = "${local.statefulset_postgres_master}-script-files"
+  #     config_map_name = "${local.postgres_master_statefulset}-script-files"
   #     default_mode = "0550"
   #   }]
   #   timeouts = {
@@ -1241,7 +932,7 @@ module "fin-PostgresMaster" {
   #   }
   # }
   secrets = [{
-    name = "${local.statefulset_postgres_master}-secret"
+    name = "${local.postgres_master_statefulset}-secret"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -1290,7 +981,7 @@ module "fin-PostgresReplica" {
   }
   namespace = local.namespace
   replicas = 1
-  statefulset_name = local.statefulset_postgres_replica
+  statefulset_name = local.postgres_replica_statefulset
   update_strategy = {
     type = "RollingUpdate"
   }
@@ -1330,7 +1021,7 @@ module "fin-PostgresReplica" {
       }
     }
     container = [{
-      name = "${local.statefulset_postgres_replica}-container"
+      name = "${local.postgres_replica_statefulset}-container"
       args = ["-c",
         "config_file=/postgres/config/postgresql.conf"
       ]
@@ -1343,7 +1034,7 @@ module "fin-PostgresReplica" {
         field_path = "status.podIP"
       }]
       env_from_secrets = [
-        "${local.statefulset_postgres_replica}-secret"
+        "${local.postgres_replica_statefulset}-secret"
       ]
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
@@ -1466,7 +1157,7 @@ module "fin-PostgresReplica" {
         STANDBY_MODE = "on"
       }
       env_from_secrets = [
-        "${local.statefulset_postgres_replica}-secret"
+        "${local.postgres_replica_statefulset}-secret"
       ]
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
@@ -1508,7 +1199,7 @@ module "fin-PostgresReplica" {
     }
     volume_config_map = [{
       name = "config-volume"
-      config_map_name = "${local.statefulset_postgres_replica}-conf-files"
+      config_map_name = "${local.postgres_replica_statefulset}-conf-files"
       default_mode = "0550"
       items = [{
         key = "pg_hba.conf"
@@ -1522,7 +1213,7 @@ module "fin-PostgresReplica" {
       }]
     }, {
       name = "readonly-initdb-volume"
-      config_map_name = "${local.statefulset_postgres_replica}-script-files"
+      config_map_name = "${local.postgres_replica_statefulset}-script-files"
       default_mode = "0550"
     }]
     volume_empty_dir = [{
@@ -1534,7 +1225,7 @@ module "fin-PostgresReplica" {
   #############
   config_map = [{
     # Same as volume_config_map.config_map_name.
-    name = "${local.statefulset_postgres_replica}-conf-files"
+    name = "${local.postgres_replica_statefulset}-conf-files"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -1549,7 +1240,7 @@ module "fin-PostgresReplica" {
     }
   }, {
     # Same as volume.volume_config_map.config_map_name.name.
-    name = "${local.statefulset_postgres_replica}-script-files"
+    name = "${local.postgres_replica_statefulset}-script-files"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
@@ -1560,7 +1251,7 @@ module "fin-PostgresReplica" {
     }
   }]
   secrets = [{
-    name = "${local.statefulset_postgres_replica}-secret"
+    name = "${local.postgres_replica_statefulset}-secret"
     namespace = local.namespace
     labels = {
       "app" = var.app_name
