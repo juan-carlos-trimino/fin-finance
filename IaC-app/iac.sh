@@ -35,9 +35,6 @@ display_help() {
   printf "  -c, --purge-cert-crds   Delete cluster-wide cert-manager CRDs after destroy (destroy only)\n"
   printf "                          (WARNING: Removes all Certificates/Issuers across the cluster;\n"
   printf "                          use only when decommissioning a single-purpose cluster)\n"
-  printf "  -e, --empty-dir         Use empty-dir (deploy only)\n"
-  printf "  -i, --persistent-disk   Use persistent disk (deploy only)\n"
-  printf "  -d, --postgres          Use the postgres database (deploy only)\n"
   printf "  -f, --pprof             If present, pprof is enabled (deploy only)\n"
   printf "                          (If not present, pprof is disabled)\n"
   printf "  -g, --gateway           If present, use a reverse proxy (deploy only)\n"
@@ -72,11 +69,8 @@ check_options() {
   build_image=""
   app_version=""
   purge_cert_crds=false
-  use_postgres=false
   enable_pprof=false
   use_gateway=false
-  persistent_disk=false
-  empty_dir=false
   case "$command" in
     -h|--help)
       display_help
@@ -131,20 +125,6 @@ check_options() {
         [[ "$command" == "destroy" ]] || { printf "Error: %s is only valid with 'destroy'\n" "$flag" >&2; exit 1; }
         purge_cert_crds=true
         ;;
-      -e|--empty-dir)
-        [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
-        [[ -z "$storage_type" ]] || { printf "Error: Cannot combine -e/--empty-dir and -i/--persistent-disk\n" >&2; exit 1; }
-        storage_type="empty-dir"
-        ;;
-      -i|--persistent-disk)
-        [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
-        [[ -z "$storage_type" ]] || { printf "Error: Cannot combine -e/--empty-dir and -i/--persistent-disk\n" >&2; exit 1; }
-        storage_type="persistent-disk"
-        ;;
-      -d|--postgres)
-        [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
-        use_postgres=true
-        ;;
       -f|--pprof)
         [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
         enable_pprof=true
@@ -175,15 +155,6 @@ check_options() {
   then
     [[ -n "$app_version" ]] || { printf "Error: -v/--version is required for 'deploy'\n" >&2; exit 1; }
     [[ -n "$build_image" ]] || { printf "Error: Either -b/--build or -n/--no-build is required for 'deploy'\n" >&2; exit 1; }
-    [[ -n "$storage_type" ]] || { printf "Error: Either -e/--empty-dir or -i/--persistent-disk is required for 'deploy'\n" >&2; exit 1; }
-  fi
-  #
-  if [[ "$storage_type" == "persistent-disk" ]];
-  then
-    persistent_disk=true
-  elif [[ "$storage_type" == "empty-dir" ]];
-  then
-    empty_dir=true
   fi
   # Build global Terraform arguments array
   tf_args=()
@@ -220,11 +191,8 @@ printf '****************************\n\n'
 : "$action"
 : "$build_image"
 : "$app_version"
-: "$use_postgres"
 : "$enable_pprof"
 : "$use_gateway"
-: "$persistent_disk"
-: "$empty_dir"
 #
 printf "*********************\n"
 printf "Debug - variables    \n"
@@ -232,18 +200,12 @@ printf "*********************\n"
 printf "action = $action\n"
 printf "build_image = $build_image\n"
 printf "app_version = $app_version\n"
-printf "use_postgres = $use_postgres\n"
 printf "enable_pprof = $enable_pprof\n"
 printf "use_gatewate = $use_gateway\n"
-printf "persistent_disk = $persistent_disk\n"
-printf "empty_dir = $empty_dir\n\n"
 #
 common_vars=(
-  -var "db_postgres=$use_postgres"
   -var "pprof=$enable_pprof"
   -var "reverse_proxy=$use_gateway"
-  -var "persistent_disk=$persistent_disk"
-  -var "empty_dir=$empty_dir"
 )
 # It checks whether the string is non-empty (-n), so when build_image="", the condition is false and that common_vars+=(...)
 # line is completely skipped.
@@ -402,11 +364,8 @@ then
     cat <<EOF > "${script_dir}/last-deploy.tfvars"
 build_image     = ${build_image}
 app_version     = "${app_version}"
-db_postgres     = ${use_postgres}
 pprof           = ${enable_pprof}
 reverse_proxy   = ${use_gateway}
-persistent_disk = ${persistent_disk}
-empty_dir       = ${empty_dir}
 k8s_crds        = false
 EOF
   fi

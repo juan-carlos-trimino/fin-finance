@@ -131,11 +131,6 @@ variable k8s_crds {  # CustomResourceDefinitions
   default = false
 }
 
-variable db_postgres {
-  type = bool
-  default = false
-}
-
 #######
 # OCI #
 #######
@@ -321,7 +316,7 @@ variable postgres_replication_password {
 # https://hub.docker.com/_/postgres#pgdata
 variable postgres_data {
   description = "PGDATA: It defines another location for the database files."
-  default = "/postgres-data"
+  default = "/postgresdata"
   type = string
 }
 

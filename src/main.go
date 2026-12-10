@@ -13,6 +13,7 @@ package main
 import (
   admin "finance/webfinances/wfadmin"  //Importing a package and assigning it a local alias.
   bank "finance/databases/banking"  //Importing a package and assigning it a local alias.
+  banking "finance/webfinances/wfbanking"  //Importing a package and assigning it a local alias.
   "context"
   "crypto/ecdsa"
   "crypto/elliptic"
@@ -25,7 +26,6 @@ import (
   "finance/config"
   "finance/renderer"
   "finance/webfinances"
-  banking "finance/webfinances/wfbanking"  //Importing a package and assigning it a local alias.
   "fmt"
   "io/fs"
   "math/big"
@@ -41,7 +41,7 @@ import (
 
   The package is typically only imported for the side effect of registering its HTTP handlers. However, if you use the `blank import`,
   the profile package will only register its handlers with the default multiplexer (http.DefaultServeMux).
-  **/
+  ***/
   // _ "net/http/pprof" //Blank import of pprof.
   "github.com/juan-carlos-trimino/go-logger"
   "github.com/juan-carlos-trimino/go-middlewares"
@@ -696,9 +696,11 @@ How to Proceed During Local Testing
 1. In your browser:
    * Click 'Advanced --> Proceed to localhost (unsafe)' (or type 'thisisunsafe' anywhere on the Chrome/Edge warning page).
    * Once accepted, your browser caches the exception for that session and your app loads over HTTPS with 'r.TLS != nil' active.
+
 2. In curl:
    * Pass -k (--insecure) to skip CA verification:
       curl -k https://localhost:8443
+
 ***/
 func NewSelfSignedTLSConfig() (*tls.Config, error) {
   priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
