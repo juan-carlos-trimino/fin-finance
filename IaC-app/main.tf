@@ -588,53 +588,68 @@ module "fin-PostgresMaster" {
       the shell to read commands from the string argument that follows.
       ***/
       command = ["/bin/sh", "-c"]
+      /***
+      Use exec before docker-entrypoint.sh: Because you are running inside /bin/sh -c, /bin/sh becomes PID 1 inside the container,
+      and docker-entrypoint.sh becomes a child process. When Kubernetes terminates or restarts the pod, it sends SIGTERM to PID 1
+      (/bin/sh), which often does not forward signals to child processes -- resulting in a SIGKILL after 30 seconds and an unclean
+      database shutdown.
+
+      Fix: Add exec so the entrypoint script replaces /bin/sh as PID 1 and handles SIGTERM cleanly.
+      ***/
       args = [<<-EOT
         printf "Initializing postgres...\n"
-        /usr/local/bin/docker-entrypoint.sh postgres --config_file=/etc/postgresql/postgresql.conf
+        exec /usr/local/bin/docker-entrypoint.sh postgres -c config_file=/etc/postgresql/postgresql.conf
         EOT
       ]
       env = {
         PGDATA = var.postgres_data
         PGPORT = var.postgres_port
       }
-      env_field = [{
-        name = "POD_IP"
-        field_path = "status.podIP"
-      }]
       env_from_secrets = [
         "${local.postgres_master_statefulset}-secret"
       ]
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
+      /***
+      Gives Postgres up to 5 minutes (30 * 10s) for initial initdb or WAL recovery.
+      10 (period_seconds) * 30 (failure_threshold) = 300s = 5m
+
+      Because startup_probe blocks liveness_probe from running until it succeeds, those two settings combine to give Postgres a
+      5-minute window to finish initdb or WAL recovery before Kubernetes ever considers killing the pod. (And as soon as pg_isready
+      succeeds once, the startup probe finishes and hands control over to the liveness and readiness probes immediately -- it
+      doesn't wait the full 5 minutes.)
+      ***/
+      startup_probe = [{
+        period_seconds = 10
+        timeout_seconds = 5
+        failure_threshold = 30
+        exec = {
+          command = ["pg_isready", "--host=127.0.0.1", "--dbname=postgres"]
+        }
+      }]
       liveness_probe = [{
-        initial_delay_seconds = 60  # Delay before the first probe.
-        period_seconds = 10  # How often to perform the probe.
-        timeout_seconds = 3  # Timeout for the probe command.
-        failure_threshold = 3  # Number of consecutive failures before marking unready.
+        # initial_delay_seconds = 30  # Delay before the first probe. See startup_probe.
+        period_seconds = 15  # How often to perform the probe.
+        timeout_seconds = 5  # Timeout for the probe command.
+        failure_threshold = 5  # Number of consecutive failures before marking unready.
         success_threshold = 1
         exec = {
-          command = ["/bin/sh",
-            "-c",
-            "pg_isready --host=$(POD_IP) --username=$(POSTGRES_USER)"
-          ]
+          command = ["pg_isready", "-h", "127.0.0.1", "-d", "postgres"]
         }
       }]
       readiness_probe = [{
-        initial_delay_seconds = 30
+        # initial_delay_seconds = 30
         period_seconds = 5
         timeout_seconds = 3
         failure_threshold = 3
-        # success_threshold = 1
+        success_threshold = 1
         exec = {
           # https://www.postgresql.org/docs/current/app-pg-isready.html
-          command = ["/bin/sh",
-            "-c",
-            "pg_isready --host=$(POD_IP) --username=$(POSTGRES_USER)"
-          ]
+          command = ["pg_isready", "-h", "127.0.0.1", "-d", "postgres", "-t", "2"]
         }
       }]
       resources = {  # QoS - Guaranteed
-        limits_cpu = "600m"
+        limits_cpu = "300m"
         limits_memory = "1Gi"
       }
       security_context = {
@@ -671,63 +686,65 @@ module "fin-PostgresMaster" {
     }]
     init_container = [{
       name = "init-postgres-master"
+      command = ["/bin/bash"]
       args = ["-c",
         <<-EOT
+        set -euo pipefail
+
         # Check if variable is set and not empty.
-        if [[ ! -n "$STANDBY_MODE" ]];
+        if [[ -z "$${STANDBY_MODE:-}" ]];
         then
           printf "The environment variable STANDBY_MODE is unset or empty.\n"
           printf "Set to \"off\" for primary server.\n"
           printf "Set to \"on\" for secondary (backup) server.\n"
           exit 1
         fi
+
         # The variable holding the path to the directory is enclosed in double quotes to handle potential spaces or special
         # characters in the path.
-        if [ ! -d "$PGDATA" ];
-        then
-          printf "Creating data directory...\n"
-          mkdir -p "$PGDATA"
-        fi
-        #
+        mkdir -p "$PGDATA" /postgresarchive
+
         if [ "$STANDBY_MODE" == "on" ];
         then
-          # Initialize from backup if data directory is empty.
-          if [ -z "$(ls -A "$PGDATA")" ];
+          # Check for PG_VERSION rather than ls -A so lost+found doesn't skip initialization
+          if [[ ! -f "$PGDATA/PG_VERSION" ]];
           then
-            printf "Initializing from backup...\n"
-            # The PGPASSWORD environment variable in PostgreSQL allows the specification of a password for database connections
-            # without requiring interactive input. This variable can be set in the shell before executing PostgreSQL client
-            # applications like psql or pg_dump.
-            export PGPASSWORD=$REPLICATION_PASSWORD
-            # https://www.postgresql.org/docs/current/app-pgbasebackup.html
-            pg_basebackup -v -D $PGDATA -U replication -R -Xs -Fp
+            printf "Waiting for primary server at %s to be ready...\n" "$PGHOST"
+            until pg_isready -U replication;
+            do
+              sleep 2
+            done
+
+            printf "Initializing standby from primary backup...\n"
+            export PGPASSWORD="$REPLICATION_PASSWORD"
+            pg_basebackup -v -w -c fast -D "$PGDATA" -U replication -R -Xs -Fp
+            unset PGPASSWORD
+          else
+            printf "Existing database found in %s, skipping pg_basebackup.\n" "$PGDATA"
           fi
         else
-          # cat /postgres/initdb/create-replication-user.sh
-          # https://hub.docker.com/_/postgres#initialization-scripts
-          if [ ! -d "/docker-entrypoint-initdb.d" ];
-          then
-            mkdir /docker-entrypoint-initdb.d
-          fi
+          mkdir -p /docker-entrypoint-initdb.d
           cp /initdb/* /docker-entrypoint-initdb.d/
-          printf "Adding credential...\n"
-          sed -i "s/#POSTGRES_USER/$${POSTGRES_USER}/g" /docker-entrypoint-initdb.d/create-replication-user.sh
-          sed -i "s/#POSTGRES_DB/$${POSTGRES_DB}/g" /docker-entrypoint-initdb.d/create-replication-user.sh
-          sed -i "s/#REPLICATION_PASSWORD/$${REPLICATION_PASSWORD}/g" /docker-entrypoint-initdb.d/create-replication-user.sh
-          printf "Changing permissions for emptyDir...\n"
-          chown -v -R 999:999 /docker-entrypoint-initdb.d && chmod -v -R 750 /docker-entrypoint-initdb.d
-          # cat /docker-entrypoint-initdb.d/create-replication-user.sh
+
+          printf "Read credentials from environment variables...\n"
+
+          printf "Setting permissions for /docker-entrypoint-initdb.d...\n"
+          chown -R 999:999 /docker-entrypoint-initdb.d
+          chmod -R 750 /docker-entrypoint-initdb.d
         fi
-        printf "Changing permissions for %s...\n" "$PGDATA"
-        chown -v -R 999:999 "$PGDATA" && chmod -v -R 700 "$PGDATA"
-        printf "Changing permissions for /postgresarchive"
-        chown -v -R 999:999 /postgresarchive && chmod -v -R 750 /postgresarchive
+
+        printf "Setting permissions for %s and /postgresarchive...\n" "$PGDATA"
+        chown -R 999:999 "$PGDATA" && chmod 700 "$PGDATA"
+        chown -R 999:999 /postgresarchive && chmod 750 /postgresarchive
         EOT
       ]
-      command = ["/bin/bash"]
       env = {
         PGDATA = var.postgres_data
         PGPORT = var.postgres_port
+        /***
+        Setting PGHOST = "" creates the PGHOST environment variable inside the container with an empty string value, which tells
+        Postgres client tools (psql, pg_isready, pg_basebackup) to connect via a local Unix domain socket instead of over TCP/IP.
+        ***/
         PGHOST = ""
         # on - Secondary.
         # off - Primary.
@@ -848,89 +865,8 @@ module "fin-PostgresMaster" {
     }
     data = {
       "create-replication-user.sh" = "${file("${var.postgres_script_path}/create-replication-user.sh")}"
-      #jct  "banking-system.sh" = "${file("${var.postgres_script_path}/banking-system.sh")}"
     }
   }]
-  # job = {
-  #   name = local.job_postgres_sql
-  #   backoff_limit = 3
-  #   container = [{
-  #     name = "${local.job_postgres_sql}-container"
-  #     /***
-  #     The pg_isready utility in PostgreSQL is designed to check the connection status of a
-  #     PostgreSQL database server. It determines whether a server is accepting connections and
-  #     returns an exit status to indicate the result. This is particularly useful in scripting and
-  #     automation, especially when dealing with server startup or containerized environments where
-  #     you need to ensure the database is fully operational before other services attempt to
-  #     connect.
-
-  #     pg_isready attempts to establish a connection to the specified PostgreSQL server, using
-  #     parameters like hostname, port, and username. It does not require a correct password or
-  #     database name to determine the server's status, though providing incorrect values will result
-  #     in a logged failed connection attempt on the server side.
-
-  #     If your database is running initialization scripts (e.g., in Docker's
-  #     /docker-entrypoint-initdb.d), pg_isready might report the server as ready even if these
-  #     scripts are still running and the database is not fully populated. Consider the implications
-  #     for your specific use case.
-  #     ***/
-  #     args = [
-  #       "./postgres/scripts/banking-system.sh ./postgres/sql/banking-system.sql"
-  #     ]
-  #     command = ["bash", "-c"]
-  #     image = var.postgres_image_tag
-  #     image_pull_policy = "IfNotPresent"
-  #     # https://www.postgresql.org/docs/current/libpq-envars.html
-  #     env = {
-  #       PGHOST = local.svc_postgres_master
-  #       PGPORT = var.postgres_port
-  #     }
-  #     env_from_secrets = [
-  #       "${local.postgres_master_statefulset}-secret"
-  #     ]
-  #     security_context = {
-  #       allow_privilege_escalation = false
-  #       privileged = false
-  #       read_only_root_filesystem = true
-  #     }
-  #     volume_mounts = [{
-  #       name = "sql-volume"
-  #       mount_path = "/postgres/sql"
-  #       read_only = true
-  #     }, {
-  #       name = "script-volume"
-  #       mount_path = "/postgres/scripts"
-  #       read_only = true
-  #     }]
-  #   }]
-  #   labels = {
-  #     "app" = var.app_name
-  #     "db" = var.postgres_db_label
-  #   }
-  #   namespace = local.namespace
-  #   restart_policy = "OnFailure"
-  #   security_context = {
-  #     fs_group = 2999
-  #     run_as_non_root = true
-  #     run_as_user = 2999
-  #     run_as_group = 2999
-  #   }
-  #   volume_config_map = [{
-  #     name = "sql-volume"
-  #     config_map_name = "${local.postgres_master_statefulset}-sql-files"
-  #     default_mode = "0550"
-  #   }, {
-  #     name = "script-volume"
-  #     config_map_name = "${local.postgres_master_statefulset}-script-files"
-  #     default_mode = "0550"
-  #   }]
-  #   timeouts = {
-  #     # If the job takes too long, K8s ends the deployment and issues the error:
-  #     #   Error: job: finances/fin-postgres-sql-job is not in complete state
-  #     # To avoid the error, set the timeout accordingly.
-  #     create = "120s"
-  #   }
-  # }
   secrets = [{
     name = "${local.postgres_master_statefulset}-secret"
     namespace = local.namespace
@@ -965,6 +901,11 @@ module "fin-PostgresMaster" {
     type = "ClusterIP"
   }
 }
+
+
+
+
+
 
 module "fin-Redis" {
   count = var.k8s_crds ? 0 : 1
