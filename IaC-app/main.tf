@@ -570,7 +570,7 @@ module "fin-PostgresMaster" {
         preferred_during_scheduling_ignored_during_execution = [{
           topology_key = "kubernetes.io/hostname"
           label_selector = {
-            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label "aff-finances: running".
+            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label "aff-postgres: running".
             match_expressions = [{
               "key" = "aff-postgres"
               "operator" = "In"
@@ -624,7 +624,7 @@ module "fin-PostgresMaster" {
         timeout_seconds = 5
         failure_threshold = 30
         exec = {
-          command = ["pg_isready", "--host=127.0.0.1", "--dbname=postgres"]
+          command = ["pg_isready", "--host=127.0.0.1", "-d", var.postgres_db, "-U", var.postgres_user, "-t", "2", "--quiet"]
         }
       }]
       liveness_probe = [{
@@ -634,7 +634,7 @@ module "fin-PostgresMaster" {
         failure_threshold = 5  # Number of consecutive failures before marking unready.
         success_threshold = 1
         exec = {
-          command = ["pg_isready", "-h", "127.0.0.1", "-d", "postgres"]
+          command = ["pg_isready", "-h", "127.0.0.1", "-d", var.postgres_db, "-U", var.postgres_user, "-t", "2", "--quiet"]
         }
       }]
       readiness_probe = [{
@@ -645,7 +645,7 @@ module "fin-PostgresMaster" {
         success_threshold = 1
         exec = {
           # https://www.postgresql.org/docs/current/app-pg-isready.html
-          command = ["pg_isready", "-h", "127.0.0.1", "-d", "postgres", "-t", "2"]
+          command = ["pg_isready", "-h", "127.0.0.1", "-d", var.postgres_db, "-U", var.postgres_user, "-t", "2", "--quiet"]
         }
       }]
       resources = {  # QoS - Guaranteed
@@ -715,9 +715,15 @@ module "fin-PostgresMaster" {
               sleep 2
             done
 
-            printf "Initializing standby from primary backup...\n"
+            SLOT_NAME="$${REPLICATION_SLOT:-replica_slot}"
             export PGPASSWORD="$REPLICATION_PASSWORD"
-            pg_basebackup -v -w -c fast -D "$PGDATA" -U replication -R -Xs -Fp
+
+            # Drop the slot if a previous replica PVC was wiped so -C succeeds cleanly
+            psql -v ON_ERROR_STOP=1 -U replication -d postgres -c \
+              "SELECT pg_drop_replication_slot('$SLOT_NAME') FROM pg_replication_slots WHERE slot_name = '$SLOT_NAME' AND NOT active;"
+
+            printf "Initializing standby from primary backup using slot %s...\n" "$SLOT_NAME"
+            pg_basebackup -v -w -c fast -D "$PGDATA" -U replication -R -Xs -Fp -C -S "$SLOT_NAME"
             unset PGPASSWORD
           else
             printf "Existing database found in %s, skipping pg_basebackup.\n" "$PGDATA"
@@ -749,6 +755,11 @@ module "fin-PostgresMaster" {
         # on - Secondary.
         # off - Primary.
         STANDBY_MODE = "off"
+        /***
+        Because the master runs STANDBY_MODE = "off", it skips the if [ "$STANDBY_MODE" == "on" ] block entirely and never touches
+        REPLICATION_SLOT anyway -- so leaving REPLICATION_SLOT out of the master's env block is also 100% safe.
+        ***/
+        REPLICATION_SLOT = ""
       }
       env_from_secrets = [
         "${local.postgres_master_statefulset}-secret"
@@ -835,8 +846,8 @@ module "fin-PostgresMaster" {
     volume_mode = "Filesystem"
     # https://kubernetes.io/docs/concepts/storage/persistent-volumes/?ref=kodekloud.com#access-modes
     access_modes = ["ReadWriteOnce"]
-    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
-    # for less than 50GB, the request is rounded up to 50GB.
+    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is for less than 50GB, the request
+    # is rounded up to 50GB.
     storage = "50Gi"
     storage_class_name = "oci-bv"
   }]
@@ -902,8 +913,567 @@ module "fin-PostgresMaster" {
   }
 }
 
+module "fin-PostgresReplica" {
+  count = !var.k8s_crds ? 1 : 0
+  depends_on = [
+    module.fin-PostgresMaster
+  ]
+  # Specify the location of the module, which contains the file main.tf.
+  source = "./modules/statefulset"
+  #
+  labels = {
+    "app" = var.app_name
+    "db" = var.postgres_db_label
+    "aff-postgres" = "running"
+    "postgres-db" = "secondary"
+  }
+  namespace = local.namespace
+  replicas = 1
+  statefulset_name = local.postgres_replica_statefulset
+  update_strategy = {
+    type = "RollingUpdate"
+  }
+  #######
+  # Pod #
+  #######
+  pod = {
+    affinity = {
+      pod_anti_affinity = {
+        preferred_during_scheduling_ignored_during_execution = [{
+          topology_key = "kubernetes.io/hostname"
+          label_selector = {
+            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label "aff-postgres: running".
+            match_expressions = [{
+              "key" = "aff-postgres"
+              "operator" = "In"
+              "values" = ["running"]
+            }]
+          }
+        }]
+      }
+    }
+    container = [{
+      name = "${local.postgres_replica_statefulset}-container"
+      /***
+      The official postgres image sets ENTRYPOINT ["docker-entrypoint.sh"] and CMD ["postgres"] in its Dockerfile. When you set
+      args in Kubernetes without overriding command, Kubernetes keeps docker-entrypoint.sh as the entrypoint and passes
+      ["-c", "config_file=/postgresdata/config/postgresql.conf"] to it.
+      ***/
+      args = [
+        "-c",
+        "config_file=/etc/postgresql/postgresql.conf"
+      ]
+      env = {
+        PGDATA = var.postgres_data
+        PGPORT = var.postgres_port
+      }
+      env_from_secrets = [
+        "${local.postgres_replica_statefulset}-secret"
+      ]
+      image = var.postgres_image_tag
+      image_pull_policy = "IfNotPresent"
+      startup_probe = [{
+        period_seconds = 10
+        timeout_seconds = 5
+        failure_threshold = 30
+        exec = {
+          command = ["pg_isready", "--host=127.0.0.1", "-d", var.postgres_db, "-U", var.postgres_user, "-t", "2", "--quiet"]
+        }
+      }]
+      liveness_probe = [{
+        # initial_delay_seconds = 60  # Delay before the first probe.
+        period_seconds = 10  # How often to perform the probe.
+        timeout_seconds = 3  # Timeout for the probe command.
+        failure_threshold = 3  # Number of consecutive failures before marking unready.
+        success_threshold = 1
+        exec = {
+          command = ["pg_isready", "--host=127.0.0.1", "-d", var.postgres_db, "-U", var.postgres_user, "-t", "2", "--quiet"]
+        }
+      }]
+      readiness_probe = [{
+        # initial_delay_seconds = 30
+        period_seconds = 5
+        timeout_seconds = 3
+        failure_threshold = 3
+        success_threshold = 1
+        exec = {
+          # https://www.postgresql.org/docs/current/app-pg-isready.html
+          command = ["pg_isready", "-h", "127.0.0.1", "-d", var.postgres_db, "-U", var.postgres_user, "-t", "2", "--quiet"]
+        }
+      }]
+      resources = {  # QoS - Guaranteed
+        limits_cpu = "100m"
+        limits_memory = "256Mi"
+      }
+      security_context = {
+        allow_privilege_escalation = false
+        privileged = false
+        read_only_root_filesystem = true
+      }
+      volume_mounts = [{
+        name = "postgres-volume-claim"
+        mount_path = "/postgresdata"
+        sub_path = "pgdata"
+        read_only = false
+      }, {
+        name = "postgres-volume-claim"
+        mount_path = "/postgresarchive"
+        sub_path = "archive"
+        read_only = false
+      }, {
+        # /var/run/postgresql doesn't need persistent storage: It only holds temporary Unix socket and PID files while Postgres is running.
+        name = "pg-run"
+        mount_path = "/run/postgresql"
+        read_only = false
+      }, {
+        name = "config-volume"
+        mount_path = "/etc/postgresql"
+        read_only = true
+      }, {
+        name = "writable-initdb-volume"
+        mount_path = "/docker-entrypoint-initdb.d"
+        read_only = false
+      }]
+    }]
+    init_container = [{
+      name = "init-postgres-replica"
+      command = ["/bin/bash"]
+      args = ["-c",
+        <<-EOT
+        set -euo pipefail
+
+        # Check if variable is set and not empty.
+        if [[ -z "$${STANDBY_MODE:-}" ]];
+        then
+          printf "The environment variable STANDBY_MODE is unset or empty.\n"
+          printf "Set to \"off\" for primary server.\n"
+          printf "Set to \"on\" for secondary (backup) server.\n"
+          exit 1
+        fi
+
+        # The variable holding the path to the directory is enclosed in double quotes to handle potential spaces or special
+        # characters in the path.
+        mkdir -p "$PGDATA" /postgresarchive
+
+        if [ "$STANDBY_MODE" == "on" ];
+        then
+          # Check for PG_VERSION rather than ls -A so lost+found doesn't skip initialization
+          if [[ ! -f "$PGDATA/PG_VERSION" ]];
+          then
+            printf "Waiting for primary server at %s to be ready...\n" "$PGHOST"
+            until pg_isready -U replication;
+            do
+              sleep 2
+            done
+
+            SLOT_NAME="$${REPLICATION_SLOT:-replica_slot}"
+            export PGPASSWORD="$REPLICATION_PASSWORD"
+
+            # Drop the slot if a previous replica PVC was wiped so -C succeeds cleanly
+            psql -v ON_ERROR_STOP=1 -U replication -d postgres -c \
+              "SELECT pg_drop_replication_slot('$SLOT_NAME') FROM pg_replication_slots WHERE slot_name = '$SLOT_NAME' AND NOT active;"
+
+            printf "Initializing standby from primary backup using slot %s...\n" "$SLOT_NAME"
+            pg_basebackup -v -w -c fast -D "$PGDATA" -U replication -R -Xs -Fp -C -S "$SLOT_NAME"
+            unset PGPASSWORD
+          else
+            printf "Existing database found in %s, skipping pg_basebackup.\n" "$PGDATA"
+          fi
+        else
+          mkdir -p /docker-entrypoint-initdb.d
+          cp /initdb/* /docker-entrypoint-initdb.d/
+
+          printf "Read credentials from environment variables...\n"
+
+          printf "Setting permissions for /docker-entrypoint-initdb.d...\n"
+          chown -R 999:999 /docker-entrypoint-initdb.d
+          chmod -R 750 /docker-entrypoint-initdb.d
+        fi
+
+        printf "Setting permissions for %s and /postgresarchive...\n" "$PGDATA"
+        chown -R 999:999 "$PGDATA" && chmod 700 "$PGDATA"
+        chown -R 999:999 /postgresarchive && chmod 750 /postgresarchive
+        EOT
+      ]
+      env = {
+        PGDATA = var.postgres_data
+        PGHOST = local.svc_postgres_master
+        PGPORT = var.postgres_port
+        # on - Secondary.
+        # off - Primary.
+        STANDBY_MODE = "on"
+        REPLICATION_SLOT = var.postgres_replication_slot
+      }
+      env_from_secrets = [
+        "${local.postgres_replica_statefulset}-secret"
+      ]
+      image = var.postgres_image_tag
+      image_pull_policy = "IfNotPresent"
+      security_context = {
+        run_as_user = 0
+        run_as_group = 0
+        run_as_non_root = false
+        allow_privilege_escalation = false
+        privileged = false
+        read_only_root_filesystem = true
+      }
+      volume_mounts = [{
+        name = "postgres-volume-claim"
+        mount_path = "/postgresdata"
+        sub_path   = "pgdata"
+        read_only = false
+      }, {
+        name = "postgres-volume-claim"
+        mount_path = "/postgresarchive"
+        sub_path = "archive"
+        read_only = false
+      }, {
+        name = "readonly-initdb-volume"
+        # https://hub.docker.com/_/postgres#initialization-scripts
+        mount_path = "/initdb"
+        read_only = true
+      }, {
+        name = "writable-initdb-volume"
+        mount_path = "/docker-entrypoint-initdb.d"
+        read_only = false
+      }]
+    }]
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+      "aff-postgres" = "running"
+    }
+    restart_policy = "Always"
+    # Ensure that the non-root user running the container has the necessary group permissions to
+    # access files in mounted volumes.
+    security_context = {
+      fs_group = 999
+      run_as_non_root = true
+      run_as_user = 999
+      run_as_group = 999
+    }
+    volume_config_map = [{
+      name = "config-volume"
+      config_map_name = "${local.postgres_replica_statefulset}-conf-files"
+      default_mode = "0550"
+      items = [{
+        key = "pg_hba.conf"
+        path = "pg_hba.conf"
+      }, {
+        key = "pg_ident.conf"
+        path = "pg_ident.conf"
+      }, {
+        key = "postgresql.conf"
+        path = "postgresql.conf"
+      }]
+    }, {
+      name = "readonly-initdb-volume"
+      config_map_name = "${local.postgres_replica_statefulset}-script-files"
+      default_mode = "0550"
+    }]
+    volume_empty_dir = [{
+      name = "writable-initdb-volume"
+    }, {
+      name = "pg-run"
+    }]
+  }
+  #############
+  # Resources #
+  #############
+  volume_claim_templates = [{
+    name = "postgres-volume-claim"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    volume_mode = "Filesystem"
+    # https://kubernetes.io/docs/concepts/storage/persistent-volumes/?ref=kodekloud.com#access-modes
+    access_modes = ["ReadWriteOnce"]
+    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is for less than 50GB, the request
+    # is rounded up to 50GB.
+    storage = "50Gi"
+    storage_class_name = "oci-bv"
+  }]
+  config_map = [{
+    # Same as volume_config_map.config_map_name.
+    name = "${local.postgres_replica_statefulset}-conf-files"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    data = {
+      # https://www.postgresql.org/docs/current/auth-pg-hba-conf.html
+      "pg_hba.conf" = "${file("${var.postgres_config_path}/pg_hba.conf")}"
+      # https://www.postgresql.org/docs/current/auth-username-maps.html
+      "pg_ident.conf" = "${file("${var.postgres_config_path}/pg_ident.conf")}"
+      "postgresql.conf" = "${file("${var.postgres_config_path}/postgresql.conf")}"
+    }
+  }, {
+    # Same as volume.volume_config_map.config_map_name.name.
+    name = "${local.postgres_replica_statefulset}-script-files"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    data = {
+      "create-replication-user.sh" = "${file("${var.postgres_script_path}/create-replication-user.sh")}"
+    }
+  }]
+  secrets = [{
+    name = "${local.postgres_replica_statefulset}-secret"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    # Plain-text data.
+    data = {
+      POSTGRES_DB = var.postgres_db
+      POSTGRES_USER = var.postgres_user
+      POSTGRES_PASSWORD = var.postgres_password
+      REPLICATION_PASSWORD = var.postgres_replication_password
+    }
+    type = "Opaque"
+    immutable = true
+  }]
+  service = {
+    name = local.svc_postgres_replica
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    ports = [{
+      name = "postgres"
+      service_port = 5432
+      target_port = 5432
+      protocol = "TCP"
+    }]
+    publish_not_ready_addresses = true
+    type = "ClusterIP"
+  }
+}
 
 
+module "fin-PostgresBackup" {
+  count = !var.k8s_crds ? /*1*/0 : 0
+  depends_on = [
+    module.fin-PostgresMaster
+  ]
+  # Specify the location of the module, which contains the file main.tf.
+  source = "./modules/cronjob"
+  #
+  cron_job = {
+    name = local.cronjob_postgres_backup
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    namespace = local.namespace
+    concurrency_policy = "Forbid"  # Do not allow concurrent executions.
+    # schedule = "*/1 * * * *"  # https://crontab.guru/
+    # Run every day at 04:00.
+    schedule = "0 4 * * *"  # https://crontab.guru/
+  }
+  job_template = {  # The pod.
+    name = "${local.cronjob_postgres_backup}-job-template"
+    affinity = {
+      pod_anti_affinity = {
+        required_during_scheduling_ignored_during_execution = [{
+          topology_key = "kubernetes.io/hostname"
+          label_selector = {
+            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with
+            # the label "postgres-db: primary OR postgres-db: secondary".
+            match_expressions = [{
+              "key" = "postgres-db"
+              "operator" = "In"
+              "values" = ["primary", "secondary"]
+            }]
+          }
+        }]
+      }
+    }
+    container = [{
+      name = "${local.cronjob_postgres_backup}-container"
+      command = ["./postgres/backup/postgres-backup.sh"]
+      env = {
+        PGHOST = local.svc_postgres_master
+      }
+      env_from_secrets = [
+        "${local.cronjob_postgres_backup}-secret"
+      ]
+      image = var.postgres_image_tag
+      image_pull_policy = "IfNotPresent"
+      security_context = {
+        allow_privilege_escalation = false
+        privileged = false
+        read_only_root_filesystem = true
+      }
+      volume_mounts = [{
+        name = "readonly-backup-volume"
+        mount_path = "/postgres/backup"
+        read_only = true
+      }, {
+        name = "wsf"
+        mount_path = "/wsf_data_dir"
+        read_only = false
+      }]
+    }]
+    init_container = [{
+      name = "init-pv-container"
+      args = ["-c",
+        <<-EOT
+        printf "Changing permissions for /wsf_data_dir...\n"
+        chmod -v -R 750 /wsf_data_dir
+        chown -v -R 2999:2999 /wsf_data_dir
+        EOT
+      ]
+      # Change permissions on a Kubernetes Persistent Volume.
+      command = ["/bin/sh"]
+      image = var.busybox
+      image_pull_policy = "IfNotPresent"
+      security_context = {
+        run_as_user = 0
+        run_as_group = 0
+        run_as_non_root = false
+        allow_privilege_escalation = false
+        privileged = false
+        read_only_root_filesystem = true
+      }
+      volume_mounts = [{
+        name = "wsf"
+        mount_path = "/wsf_data_dir"
+        read_only = false
+      }]
+    }]
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+      "cron-job" = "${local.cronjob_postgres_backup}"  # For pvc-inspector-pod.
+    }
+    namespace = local.namespace
+    restart_policy = "OnFailure"
+    security_context = {
+      fs_group = 2999
+      run_as_non_root = true
+      run_as_user = 2999
+      run_as_group = 2999
+    }
+    volume_config_map = [{
+      name = "readonly-backup-volume"
+      config_map_name = "${local.cronjob_postgres_backup}-script-files"
+      default_mode = "0550"
+    }]
+    volume_pv = [{
+      name = "wsf"
+      claim_name = "wsf-pvc"
+    }]
+  }
+  #############
+  # Resources #
+  #############
+  config_map = [{
+    # Same as volume_config_map.config_map_name.
+    name = "${local.cronjob_postgres_backup}-script-files"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    data = {
+      "postgres-backup.sh" = "${file("${var.postgres_script_path}/postgres-backup.sh")}"
+    }
+  }]
+  env_from_secrets = [{
+    name = "${local.cronjob_postgres_backup}-secret"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    # Plain-text data.
+    data = {
+      POSTGRES_DB = var.postgres_db
+      POSTGRES_USER = var.postgres_user
+      POSTGRES_PASSWORD = var.postgres_password
+    }
+    type = "Opaque"
+    immutable = true
+  }]
+  job = {
+    name = local.job_postgres_pvc
+    backoff_limit = 3
+    container = [{
+      name = "${local.job_postgres_pvc}-container"
+      command = ["./postgres/backup/postgres-backup.sh"]
+      image = var.postgres_image_tag
+      image_pull_policy = "IfNotPresent"
+      env = {
+        PGHOST = local.svc_postgres_master
+      }
+      env_from_secrets = [
+        "${local.cronjob_postgres_backup}-secret"
+      ]
+      security_context = {
+        allow_privilege_escalation = false
+        privileged = false
+        read_only_root_filesystem = true
+      }
+      volume_mounts = [{
+        name = "readonly-backup-volume"
+        mount_path = "/postgres/backup"
+        read_only = true
+      }, {
+        name = "wsf"
+        mount_path = "/wsf_data_dir"
+        read_only = false
+      }]
+    }]
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    namespace = local.namespace
+    restart_policy = "OnFailure"
+    security_context = {
+      fs_group = 2999
+      run_as_non_root = true
+      run_as_user = 2999
+      run_as_group = 2999
+    }
+    volume_config_map = [{
+      name = "readonly-backup-volume"
+      config_map_name = "${local.cronjob_postgres_backup}-script-files"
+      default_mode = "0550"
+    }]
+    volume_pv = [{
+      name = "wsf"
+      claim_name = "wsf-pvc"
+    }]
+    # timeouts = {
+    #   # See the sleep function in postgres-backup.sh.
+    #   create = "400s"
+    # }
+  }
+  persistent_volume_claims = [{
+    name = "wsf-pvc"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    volume_mode = "Filesystem"
+    # https://kubernetes.io/docs/concepts/storage/persistent-volumes/?ref=kodekloud.com#access-modes
+    access_modes = ["ReadWriteOnce"]
+    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
+    # for less than 50GB, the request is rounded up to 50GB.
+    storage_size = "50Gi"
+    storage_class_name = "oci-bv"
+  }]
+}
 
 
 

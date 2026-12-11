@@ -285,6 +285,12 @@ variable postgres_user {
   type = string
 }
 
+variable postgres_replication_slot {
+  # Slot names in Postgres must contain only lowercase letters, numbers, and underscores -- no hyphens.
+  default = "postgres_replica_slot_0"
+  type = string
+}
+
 # https://hub.docker.com/_/postgres#postgres_password
 variable postgres_password {
   description = "POSTGRES_PASSWORD: It sets the superuser password for PostgreSQL."
