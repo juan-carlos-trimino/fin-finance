@@ -189,8 +189,7 @@ module "certificate" {
   issuer_name = local.issuer_name
   certificate_name = "le-cert"
   # The A record maps a name to one or more IP addresses when the IP are known and stable.
-  # The CNAME record maps a name to another name. It should only be used when there are no other
-  # records on that name.
+  # The CNAME record maps a name to another name. It should only be used when there are no other records on that name.
   # common_name = "trimino.xyz"
   dns_names = ["trimino.xyz", "www.trimino.xyz"]
   secret_name = local.traefik_secret_cert_name
@@ -242,7 +241,6 @@ module "fin-finances" {  # Using emptyDir.
     "${local.cr_login_server}/${var.cr_username}/${local.finances_deployment}:${var.app_version}"
   )
   labels = {
-    "aff-finances" = "running"
     "app" = var.app_name
   }
   namespace = local.namespace
@@ -259,14 +257,18 @@ module "fin-finances" {  # Using emptyDir.
     affinity = {
       pod_anti_affinity = {
         preferred_during_scheduling_ignored_during_execution = [{
-          topology_key = "kubernetes.io/hostname"
-          label_selector = {
-            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label "aff-finances: running".
-            match_expressions = [{
-              "key" = "aff-finances"
-              "operator" = "In"
-              "values" = ["running"]
-            }]
+          weight = 100
+          pod_affinity_term = {
+            topology_key = "kubernetes.io/hostname"
+            namespaces   = [local.namespace]
+            label_selector = {
+              # Tell K8s to avoid scheduling a replica on a node where there is already a pod with the label "aff-finances: running".
+              match_expressions = [{
+                key = "aff-finances"
+                operator = "In"
+                values = ["running"]
+              }]
+            }
           }
         }]
       }
@@ -360,6 +362,7 @@ module "fin-finances" {  # Using emptyDir.
     # See empty_dir.
     init_container = [{
       name = "init-finances"
+      command = ["/bin/sh"]
       args = ["-c",
         <<-EOT
         mkdir -p /findata/health-logs
@@ -367,7 +370,6 @@ module "fin-finances" {  # Using emptyDir.
         chown -v -R 1100:1100 /findata && chmod -v -R 750 /findata
         EOT
       ]
-      command = ["/bin/sh"]
       image = var.busybox
       image_pull_policy = "IfNotPresent"
       security_context = {
@@ -409,8 +411,8 @@ module "fin-finances" {  # Using emptyDir.
       }
     }]
     labels = {
-      "aff-finances" = "running"
       "app" = var.app_name
+      "aff-finances" = "running"
     }
     # Ensure that the non-root user running the container has the necessary group permissions to
     # access files in mounted volumes.
@@ -552,8 +554,6 @@ module "fin-PostgresMaster" {
   labels = {
     "app" = var.app_name
     "db" = var.postgres_db_label
-    "aff-postgres" = "running"
-    "postgres-db" = "primary"
   }
   namespace = local.namespace
   replicas = 1
@@ -566,9 +566,11 @@ module "fin-PostgresMaster" {
   #######
   pod = {
     affinity = {
-      pod_anti_affinity = {
-        preferred_during_scheduling_ignored_during_execution = [{
+      preferred_during_scheduling_ignored_during_execution = [{
+        weight = 100
+        pod_affinity_term = {
           topology_key = "kubernetes.io/hostname"
+          namespaces = [local.namespace]
           label_selector = {
             # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label "aff-postgres: running".
             match_expressions = [{
@@ -577,8 +579,8 @@ module "fin-PostgresMaster" {
               "values" = ["running"]
             }]
           }
-        }]
-      }
+        }
+      }]
     }
     container = [{
       name = "${local.postgres_master_statefulset}-container"
@@ -777,7 +779,7 @@ module "fin-PostgresMaster" {
       volume_mounts = [{
         name = "postgres-volume-claim"
         mount_path = "/postgresdata"
-        sub_path   = "pgdata"
+        sub_path = "pgdata"
         read_only = false
       }, {
         name = "postgres-volume-claim"
@@ -799,6 +801,7 @@ module "fin-PostgresMaster" {
       "app" = var.app_name
       "db" = var.postgres_db_label
       "aff-postgres" = "running"
+      "postgres-db" = "primary"
     }
     restart_policy = "Always"
     # Ensure that the non-root user running the container has the necessary group permissions to access files in mounted volumes.
@@ -923,9 +926,7 @@ module "fin-PostgresReplica" {
   #
   labels = {
     "app" = var.app_name
-    "db" = var.postgres_db_label
-    "aff-postgres" = "running"
-    "postgres-db" = "secondary"
+    "db"  = var.postgres_db_label
   }
   namespace = local.namespace
   replicas = 1
@@ -940,14 +941,18 @@ module "fin-PostgresReplica" {
     affinity = {
       pod_anti_affinity = {
         preferred_during_scheduling_ignored_during_execution = [{
-          topology_key = "kubernetes.io/hostname"
-          label_selector = {
-            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label "aff-postgres: running".
-            match_expressions = [{
-              "key" = "aff-postgres"
-              "operator" = "In"
-              "values" = ["running"]
-            }]
+          weight = 100
+          pod_affinity_term = {
+            topology_key = "kubernetes.io/hostname"
+            namespaces   = [local.namespace]
+            label_selector = {
+              # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label "aff-postgres: running".
+              match_expressions = [{
+                "key"      = "aff-postgres"
+                "operator" = "In"
+                "values"   = ["running"]
+              }]
+            }
           }
         }]
       }
@@ -1120,7 +1125,7 @@ module "fin-PostgresReplica" {
       volume_mounts = [{
         name = "postgres-volume-claim"
         mount_path = "/postgresdata"
-        sub_path   = "pgdata"
+        sub_path = "pgdata"
         read_only = false
       }, {
         name = "postgres-volume-claim"
@@ -1142,6 +1147,7 @@ module "fin-PostgresReplica" {
       "app" = var.app_name
       "db" = var.postgres_db_label
       "aff-postgres" = "running"
+      "postgres-db" = "secondary"
     }
     restart_policy = "Always"
     # Ensure that the non-root user running the container has the necessary group permissions to
@@ -1257,15 +1263,22 @@ module "fin-PostgresReplica" {
   }
 }
 
-
+/***
+In the ./modules/cronjob module, cron_job + job_template work together to create the recurring scheduled backup (CronJob), while
+job creates a separate, one-off immediate Job that runs as soon as you execute terraform apply.
+***/
 module "fin-PostgresBackup" {
-  count = !var.k8s_crds ? /*1*/0 : 0
+  count = !var.k8s_crds ? 1 : 0
   depends_on = [
-    module.fin-PostgresMaster
+    module.fin-PostgresMaster,
+    module.fin-PostgresReplica
   ]
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/cronjob"
-  #
+  /***
+  Defines when and how often to run (schedule = "0 4 * * *"), concurrency rules (Forbid), and history limits. It does not run
+  containers directly; it spawns a Job on schedule.
+  ***/
   cron_job = {
     name = local.cronjob_postgres_backup
     labels = {
@@ -1273,34 +1286,50 @@ module "fin-PostgresBackup" {
       "db" = var.postgres_db_label
     }
     namespace = local.namespace
-    concurrency_policy = "Forbid"  # Do not allow concurrent executions.
+    # Prevents overlapping pg_dump jobs from colliding if a backup ever runs long.
+    concurrency_policy = "Forbid"
     # schedule = "*/1 * * * *"  # https://crontab.guru/
-    # Run every day at 04:00.
-    schedule = "0 4 * * *"  # https://crontab.guru/
+    # Runs daily at 04:00 (off-peak overnight hours; note Kubernetes CronJob uses the controller-manager's timezone -- usually
+    # UTC—unless time_zone is specified in kubernetes_cron_job_v1).
+    schedule = "0 4 * * *" # https://crontab.guru/
   }
-  job_template = {  # The pod.
+  /***
+  Defines the Pod template (container image, postgres-backup.sh command, PGHOST, affinity, PVC mounts, security context) that
+  cron_job uses every night at 04:00 when creating its scheduled Job.
+  ***/
+  job_template = { # The pod.
     name = "${local.cronjob_postgres_backup}-job-template"
     affinity = {
       pod_anti_affinity = {
-        required_during_scheduling_ignored_during_execution = [{
-          topology_key = "kubernetes.io/hostname"
-          label_selector = {
-            # Tell K8s to avoid scheduling a replica in a node where there is already a replica with
-            # the label "postgres-db: primary OR postgres-db: secondary".
-            match_expressions = [{
-              "key" = "postgres-db"
-              "operator" = "In"
-              "values" = ["primary", "secondary"]
-            }]
+        preferred_during_scheduling_ignored_during_execution = [{
+          weight = 100
+          pod_affinity_term = {
+            topology_key = "kubernetes.io/hostname"
+            namespaces = [local.namespace]
+            label_selector = {
+              # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label
+              # "postgres-db: primary OR postgres-db: secondary".
+              match_expressions = [{
+                "key" = "postgres-db"
+                "operator" = "In"
+                "values" = ["primary", "secondary"]
+              }]
+            }
           }
         }]
       }
     }
     container = [{
       name = "${local.cronjob_postgres_backup}-container"
-      command = ["./postgres/backup/postgres-backup.sh"]
+      command = ["/bin/bash", "/postgres/postgres-backup.sh"]
       env = {
-        PGHOST = local.svc_postgres_master
+        PGHOST = local.svc_postgres_replica
+        # Points the home directory of non-root UID 2999 (which has no entry in /etc/passwd) to the writable emptyDir mount
+        # instead of /. When UID 2999 isn't in /etc/passwd, $HOME defaults to /.
+        HOME = "/tmp"
+        # Explicitly tells psql not to save command history to disk at all during automated backup runs.
+        PSQL_HISTORY = "/dev/null"
+        BACKUP_RETENTION_DAYS = tostring(var.postgres_backup_retention_days)
       }
       env_from_secrets = [
         "${local.cronjob_postgres_backup}-secret"
@@ -1313,46 +1342,26 @@ module "fin-PostgresBackup" {
         read_only_root_filesystem = true
       }
       volume_mounts = [{
-        name = "readonly-backup-volume"
-        mount_path = "/postgres/backup"
+        name = "readonly-config"
+        mount_path = "/postgres"
         read_only = true
       }, {
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
+        name = "postgres-backup"
+        mount_path = "/postgresbackup"
         read_only = false
-      }]
-    }]
-    init_container = [{
-      name = "init-pv-container"
-      args = ["-c",
-        <<-EOT
-        printf "Changing permissions for /wsf_data_dir...\n"
-        chmod -v -R 750 /wsf_data_dir
-        chown -v -R 2999:2999 /wsf_data_dir
-        EOT
-      ]
-      # Change permissions on a Kubernetes Persistent Volume.
-      command = ["/bin/sh"]
-      image = var.busybox
-      image_pull_policy = "IfNotPresent"
-      security_context = {
-        run_as_user = 0
-        run_as_group = 0
-        run_as_non_root = false
-        allow_privilege_escalation = false
-        privileged = false
-        read_only_root_filesystem = true
-      }
-      volume_mounts = [{
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
+      }, {
+        # When read_only_root_filesystem = true, the container's entire root filesystem (/, /tmp, /var/tmp, etc.) is locked as
+        # read-only so an attacker or buggy script cannot modify binaries or write arbitrary files to the container image layer.
+        # However, bash, psql, pg_dump, and gzip rely on /tmp (and $HOME) for normal transient operations.
+        name = "temp"
+        mount_path = "/tmp"
         read_only = false
       }]
     }]
     labels = {
       "app" = var.app_name
       "db" = var.postgres_db_label
-      "cron-job" = "${local.cronjob_postgres_backup}"  # For pvc-inspector-pod.
+      "cron-job" = "${local.cronjob_postgres_backup}" # For pvc-inspector-pod.
     }
     namespace = local.namespace
     restart_policy = "OnFailure"
@@ -1363,18 +1372,37 @@ module "fin-PostgresBackup" {
       run_as_group = 2999
     }
     volume_config_map = [{
-      name = "readonly-backup-volume"
+      name = "readonly-config"
       config_map_name = "${local.cronjob_postgres_backup}-script-files"
-      default_mode = "0550"
+      default_mode = "0555"
+    }]
+    # /tmp (empty_dir) supports read_only_root_filesystem = true, and /postgresbackup
+    volume_empty_dir = [{
+      name = "temp"
     }]
     volume_pv = [{
-      name = "wsf"
-      claim_name = "wsf-pvc"
+      name = "postgres-backup"
+      claim_name = "postgres-backup-pvc"
     }]
   }
   #############
   # Resources #
   #############
+  persistent_volume_claims = [{
+    name = "postgres-backup-pvc"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "db" = var.postgres_db_label
+    }
+    volume_mode = "Filesystem"
+    # https://kubernetes.io/docs/concepts/storage/persistent-volumes/?ref=kodekloud.com#access-modes
+    access_modes = ["ReadWriteOnce"]
+    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
+    # for less than 50GB, the request is rounded up to 50GB.
+    storage_size = "50Gi"
+    storage_class_name = "oci-bv"
+  }]
   config_map = [{
     # Same as volume_config_map.config_map_name.
     name = "${local.cronjob_postgres_backup}-script-files"
@@ -1403,16 +1431,52 @@ module "fin-PostgresBackup" {
     type = "Opaque"
     immutable = true
   }]
-  job = {
+  /***
+  Runs immediately once during terraform apply (and never repeats on a schedule).
+
+  job is an optional convenience in the custom module: Because a newly created CronJob sits idle until its next scheduled trigger
+  (04:00), defining job in ./modules/cronjob forces an immediate initial backup right when terraform apply finishes.
+
+  (One small watch-out with keeping both: Because postgres-backup-pvc is ReadWriteOnce, if you ever run terraform apply right around
+  04:00 while the scheduled CronJob pod is running on another node, the two pods could contend for the single-node volume attachment.
+  For normal daytime terraform apply runs, having job run an immediate verification backup is very handy.)
+
+  job is completely optional in Kubernetes (a CronJob only requires cron_job + job_template), and removing job from fin-PostgresBackup
+  eliminates both the ReadWriteOnce PVC race condition and a whole duplicate pod definition.
+  ***/
+  job = var. postgres_run_immediate_backup ? {
     name = local.job_postgres_pvc
     backoff_limit = 3
+    affinity = {
+      pod_anti_affinity = {
+        preferred_during_scheduling_ignored_during_execution = [{
+          weight = 100
+          pod_affinity_term = {
+            topology_key = "kubernetes.io/hostname"
+            namespaces = [local.namespace]
+            label_selector = {
+              # Tell K8s to avoid scheduling a replica in a node where there is already a replica with the label
+              # "postgres-db: primary OR postgres-db: secondary".
+              match_expressions = [{
+                "key" = "postgres-db"
+                "operator" = "In"
+                "values" = ["primary", "secondary"]
+              }]
+            }
+          }
+        }]
+      }
+    }
     container = [{
       name = "${local.job_postgres_pvc}-container"
-      command = ["./postgres/backup/postgres-backup.sh"]
+      command = ["/bin/bash", "/postgresscript/postgres-backup.sh"]
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
       env = {
-        PGHOST = local.svc_postgres_master
+        PGHOST = local.svc_postgres_replica
+        HOME = "/tmp"
+        PSQL_HISTORY = "/dev/null"
+        BACKUP_RETENTION_DAYS = tostring(var.postgres_backup_retention_days)
       }
       env_from_secrets = [
         "${local.cronjob_postgres_backup}-secret"
@@ -1423,12 +1487,16 @@ module "fin-PostgresBackup" {
         read_only_root_filesystem = true
       }
       volume_mounts = [{
-        name = "readonly-backup-volume"
-        mount_path = "/postgres/backup"
+        name = "readonly-config"
+        mount_path = "/postgresscript"
         read_only = true
+        }, {
+        name = "postgres-backup-pvc"
+        mount_path = "/postgresbackup"
+        read_only = false
       }, {
-        name = "wsf"
-        mount_path = "/wsf_data_dir"
+        name = "temp"
+        mount_path = "/tmp"
         read_only = false
       }]
     }]
@@ -1445,34 +1513,18 @@ module "fin-PostgresBackup" {
       run_as_group = 2999
     }
     volume_config_map = [{
-      name = "readonly-backup-volume"
+      name = "readonly-config"
       config_map_name = "${local.cronjob_postgres_backup}-script-files"
-      default_mode = "0550"
+      default_mode = "0555"
+    }]
+    volume_empty_dir = [{
+      name = "temp"
     }]
     volume_pv = [{
-      name = "wsf"
-      claim_name = "wsf-pvc"
+      name       = "postgres-backup-pvc"
+      claim_name = "postgres-backup-pvc"
     }]
-    # timeouts = {
-    #   # See the sleep function in postgres-backup.sh.
-    #   create = "400s"
-    # }
-  }
-  persistent_volume_claims = [{
-    name = "wsf-pvc"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-      "db" = var.postgres_db_label
-    }
-    volume_mode = "Filesystem"
-    # https://kubernetes.io/docs/concepts/storage/persistent-volumes/?ref=kodekloud.com#access-modes
-    access_modes = ["ReadWriteOnce"]
-    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
-    # for less than 50GB, the request is rounded up to 50GB.
-    storage_size = "50Gi"
-    storage_class_name = "oci-bv"
-  }]
+  } : null
 }
 
 
@@ -1721,4 +1773,3 @@ module "fin-Redis-StatefulSet" {
     used when you want to execute a complex script or multiple commands within a single argument to
     the shell. See https://yaml.org/spec/1.2.2/#8112-block-chomping-indicator.
     ***/
-    # >-

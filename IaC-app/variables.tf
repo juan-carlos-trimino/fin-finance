@@ -306,10 +306,24 @@ variable postgres_sslmode {
   type = string
 }
 
+# Whenever you want to force an immediate backup during a deployment, you just pass -var="postgres_run_immediate_backup=true"
+# without editing any HCL files; i.e., run
+# terraform plan -target='module.fin-PostgresBackup' -var="postgres_run_immediate_backup=true"
+variable postgres_run_immediate_backup {
+  default = false
+  type = bool
+}
+
 variable postgres_connect_timeout {
   description = "It prevents hanging indefinitely if the database host is unreachable."
   default = 4
   type = number
+}
+
+variable postgres_backup_retention_days {
+  description = "Number of days to retain PostgreSQL backup directories before pruning."
+  type = number
+  default = 7
 }
 
 variable postgres_replication_password {

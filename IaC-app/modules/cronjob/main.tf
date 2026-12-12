@@ -68,6 +68,73 @@ variable job {
     backoff_limit = optional(number, 6)
     labels = optional(map(string))
     namespace = optional(string, "default")
+    affinity = optional(object({
+      pod_anti_affinity = optional(object({
+        required_during_scheduling_ignored_during_execution = optional(list(object({
+          topology_key = string
+          namespaces = optional(set(string), [])
+          label_selector = optional(object({
+            match_labels = optional(map(string), {})
+            match_expressions = optional(list(object({
+              key = string
+              # Valid operators are In, NotIn, Exists, and DoesNotExist.
+              operator = string
+              # If the operator is In or NotIn, the values array must be non-empty. If the operator is
+              # Exists or DoesNotExist, the values array must be empty.
+              values = set(string)
+            })), [])
+          }), {})
+        })), [])
+        preferred_during_scheduling_ignored_during_execution = optional(list(object({
+          weight = optional(number, 100)
+          pod_affinity_term = object({
+            topology_key = string
+            namespaces = optional(set(string), [])
+            label_selector = optional(object({
+              match_labels = optional(map(string), {})
+              match_expressions = optional(list(object({
+                key = string
+                operator = string
+                values = set(string)
+              })), [])
+            }), {})
+          })
+        })), [])
+      }), {})
+      #
+      pod_affinity = optional(object({
+        required_during_scheduling_ignored_during_execution = optional(list(object({
+          topology_key = string
+          namespaces = optional(set(string), [])
+          label_selector = optional(object({
+            match_labels = optional(map(string), {})
+            match_expressions = optional(list(object({
+              key = string
+              # Valid operators are In, NotIn, Exists, and DoesNotExist.
+              operator = string
+              # If the operator is In or NotIn, the values array must be non-empty. If the operator is
+              # Exists or DoesNotExist, the values array must be empty.
+              values = set(string)
+            })), [])
+          }), {})
+        })), [])
+        preferred_during_scheduling_ignored_during_execution = optional(list(object({
+          weight = optional(number, 100)
+          pod_affinity_term = object({
+            topology_key = string
+            namespaces = optional(set(string), [])
+            label_selector = optional(object({
+              match_labels = optional(map(string), {})
+              match_expressions = optional(list(object({
+                key = string
+                operator = string
+                values = set(string)
+              })), [])
+            }), {})
+          })
+        })), [])
+      }), {})
+    }), {})
     container = list(object({
       name = optional(string)
       args = optional(list(string))
@@ -165,6 +232,12 @@ variable job {
         path = string
       })), [])
     })), [])
+    # A temporary directory that shares a pod's lifetime.
+    volume_empty_dir = optional(list(object({
+      name = string
+      medium = optional(string)
+      size_limit = optional(string)
+    })), [])
     volume_pv = optional(list(object({
       name = string
       claim_name = string
@@ -213,7 +286,6 @@ variable job_template {
     ttl_seconds_after_finished = optional(string)
     # spec.job_template.spec.template
     affinity = optional(object({
-      # affinity_type = string
       pod_anti_affinity = optional(object({
         required_during_scheduling_ignored_during_execution = optional(list(object({
           topology_key = string
@@ -229,6 +301,21 @@ variable job_template {
               values = set(string)
             })), [])
           }), {})
+        })), [])
+        preferred_during_scheduling_ignored_during_execution = optional(list(object({
+          weight = optional(number, 100)
+          pod_affinity_term = object({
+            topology_key = string
+            namespaces = optional(set(string), [])
+            label_selector = optional(object({
+              match_labels = optional(map(string), {})
+              match_expressions = optional(list(object({
+                key = string
+                operator = string
+                values = set(string)
+              })), [])
+            }), {})
+          })
         })), [])
       }), {})
       #
@@ -247,6 +334,21 @@ variable job_template {
               values = set(string)
             })), [])
           }), {})
+        })), [])
+        preferred_during_scheduling_ignored_during_execution = optional(list(object({
+          weight = optional(number, 100)
+          pod_affinity_term = object({
+            topology_key = string
+            namespaces = optional(set(string), [])
+            label_selector = optional(object({
+              match_labels = optional(map(string), {})
+              match_expressions = optional(list(object({
+                key = string
+                operator = string
+                values = set(string)
+              })), [])
+            }), {})
+          })
         })), [])
       }), {})
     }), {})
@@ -424,6 +526,12 @@ variable job_template {
         path = string
       })), [])
     })), [])
+    # A temporary directory that shares a pod's lifetime.
+    volume_empty_dir = optional(list(object({
+      name = string
+      medium = optional(string)
+      size_limit = optional(string)
+    })), [])
     volume_pv = optional(list(object({
       name = string
       claim_name = string
@@ -565,6 +673,123 @@ resource "kubernetes_job_v1" "immediate_job" {
         labels = var.job.labels
       }
       spec {
+        dynamic "affinity" {
+          for_each = var.job.affinity == {} ? [] : [1]
+          content {
+            dynamic "pod_anti_affinity" {
+              for_each = var.job.affinity.pod_anti_affinity == {} ? [] : [1]
+              content {
+                dynamic "required_during_scheduling_ignored_during_execution" {
+                  for_each = var.job.affinity.pod_anti_affinity.required_during_scheduling_ignored_during_execution
+                  iterator = it
+                  content {
+                    topology_key = it.value.topology_key
+                    namespaces = it.value.namespaces
+                    dynamic "label_selector" {
+                      for_each = it.value.label_selector != null ? [it.value.label_selector] : []
+                      iterator = it1
+                      content {
+                        match_labels = it1.value.match_labels
+                        dynamic "match_expressions" {
+                          for_each = it1.value.match_expressions
+                          iterator = it2
+                          content {
+                            key = it2.value.key
+                            operator = it2.value.operator
+                            values = it2.value.values
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                dynamic "preferred_during_scheduling_ignored_during_execution" {
+                  for_each = var.job.affinity.pod_anti_affinity.preferred_during_scheduling_ignored_during_execution
+                  iterator = it
+                  content {
+                    weight = it.value.weight
+                    pod_affinity_term {
+                      topology_key = it.value.pod_affinity_term.topology_key
+                      namespaces = it.value.pod_affinity_term.namespaces
+                      dynamic "label_selector" {
+                        for_each = it.value.pod_affinity_term.label_selector != null ? [it.value.pod_affinity_term.label_selector] : []
+                        iterator = it1
+                        content {
+                          match_labels = it1.value.match_labels
+                          dynamic "match_expressions" {
+                            for_each = it1.value.match_expressions
+                            iterator = it2
+                            content {
+                              key = it2.value.key
+                              operator = it2.value.operator
+                              values = it2.value.values
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            dynamic "pod_affinity" {
+              for_each = var.job.affinity.pod_affinity == {} ? [] : [1]
+              content {
+                dynamic "required_during_scheduling_ignored_during_execution" {
+                  for_each = var.job.affinity.pod_affinity.required_during_scheduling_ignored_during_execution
+                  iterator = it
+                  content {
+                    topology_key = it.value.topology_key
+                    namespaces = it.value.namespaces
+                    dynamic "label_selector" {
+                      for_each = it.value.label_selector != null ? [it.value.label_selector] : []
+                      iterator = it1
+                      content {
+                        match_labels = it1.value.match_labels
+                        dynamic "match_expressions" {
+                          for_each = it1.value.match_expressions
+                          iterator = it2
+                          content {
+                            key = it2.value.key
+                            operator = it2.value.operator
+                            values = it2.value.values
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                dynamic "preferred_during_scheduling_ignored_during_execution" {
+                  for_each = var.job.affinity.pod_affinity.preferred_during_scheduling_ignored_during_execution
+                  iterator = it
+                  content {
+                    weight = it.value.weight
+                    pod_affinity_term {
+                      topology_key = it.value.pod_affinity_term.topology_key
+                      namespaces = it.value.pod_affinity_term.namespaces
+                      dynamic "label_selector" {
+                        for_each = it.value.pod_affinity_term.label_selector != null ? [it.value.pod_affinity_term.label_selector] : []
+                        iterator = it1
+                        content {
+                          match_labels = it1.value.match_labels
+                          dynamic "match_expressions" {
+                            for_each = it1.value.match_expressions
+                            iterator = it2
+                            content {
+                              key = it2.value.key
+                              operator = it2.value.operator
+                              values = it2.value.values
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
         dynamic "container" {
           for_each = var.job.container
           iterator = it
@@ -802,19 +1027,51 @@ resource "kubernetes_cron_job_v1" "cronjob" {
                       for_each = var.job_template.affinity.pod_anti_affinity.required_during_scheduling_ignored_during_execution
                       iterator = it
                       content {
-                        label_selector {
-                          match_labels = it.value.label_selector.match_labels
-                          dynamic "match_expressions" {
-                            for_each = it.value.label_selector.match_expressions
-                            iterator = it1
-                            content {
-                              key = it1.value.key
-                              operator = it1.value.operator
-                              values = it1.value.values
+                        topology_key = it.value.topology_key
+                        namespaces = it.value.namespaces
+                        dynamic "label_selector" {
+                          for_each = it.value.label_selector != null ? [it.value.label_selector] : []
+                          iterator = it1
+                          content {
+                            match_labels = it1.value.match_labels
+                            dynamic "match_expressions" {
+                              for_each = it1.value.match_expressions
+                              iterator = it2
+                              content {
+                                key = it2.value.key
+                                operator = it2.value.operator
+                                values = it2.value.values
+                              }
                             }
                           }
                         }
-                        topology_key = "kubernetes.io/hostname"
+                      }
+                    }
+                    dynamic "preferred_during_scheduling_ignored_during_execution" {
+                      for_each = var.job_template.affinity.pod_anti_affinity.preferred_during_scheduling_ignored_during_execution
+                      iterator = it
+                      content {
+                        weight = it.value.weight
+                        pod_affinity_term {
+                          topology_key = it.value.pod_affinity_term.topology_key
+                          namespaces = it.value.pod_affinity_term.namespaces
+                          dynamic "label_selector" {
+                            for_each = it.value.pod_affinity_term.label_selector != null ? [it.value.pod_affinity_term.label_selector] : []
+                            iterator = it1
+                            content {
+                              match_labels = it1.value.match_labels
+                              dynamic "match_expressions" {
+                                for_each = it1.value.match_expressions
+                                iterator = it2
+                                content {
+                                  key = it2.value.key
+                                  operator = it2.value.operator
+                                  values = it2.value.values
+                                }
+                              }
+                            }
+                          }
+                        }
                       }
                     }
                   }
@@ -826,19 +1083,51 @@ resource "kubernetes_cron_job_v1" "cronjob" {
                       for_each = var.job_template.affinity.pod_affinity.required_during_scheduling_ignored_during_execution
                       iterator = it
                       content {
-                        label_selector {
-                          match_labels = it.value.label_selector.match_labels
-                          dynamic "match_expressions" {
-                            for_each = it.value.label_selector.match_expressions
-                            iterator = it1
-                            content {
-                              key = it1.value.key
-                              operator = it1.value.operator
-                              values = it1.value.values
+                        topology_key = it.value.topology_key
+                        namespaces = it.value.namespaces
+                        dynamic "label_selector" {
+                          for_each = it.value.label_selector != null ? [it.value.label_selector] : []
+                          iterator = it1
+                          content {
+                            match_labels = it1.value.match_labels
+                            dynamic "match_expressions" {
+                              for_each = it1.value.match_expressions
+                              iterator = it2
+                              content {
+                                key = it2.value.key
+                                operator = it2.value.operator
+                                values = it2.value.values
+                              }
                             }
                           }
                         }
-                        topology_key = "kubernetes.io/hostname"
+                      }
+                    }
+                    dynamic "preferred_during_scheduling_ignored_during_execution" {
+                      for_each = var.job_template.affinity.pod_affinity.preferred_during_scheduling_ignored_during_execution
+                      iterator = it
+                      content {
+                        weight = it.value.weight
+                        pod_affinity_term {
+                          topology_key = it.value.pod_affinity_term.topology_key
+                          namespaces = it.value.pod_affinity_term.namespaces
+                          dynamic "label_selector" {
+                            for_each = it.value.pod_affinity_term.label_selector != null ? [it.value.pod_affinity_term.label_selector] : []
+                            iterator = it1
+                            content {
+                              match_labels = it1.value.match_labels
+                              dynamic "match_expressions" {
+                                for_each = it1.value.match_expressions
+                                iterator = it2
+                                content {
+                                  key = it2.value.key
+                                  operator = it2.value.operator
+                                  values = it2.value.values
+                                }
+                              }
+                            }
+                          }
+                        }
                       }
                     }
                   }

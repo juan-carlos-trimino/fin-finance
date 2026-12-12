@@ -138,7 +138,6 @@ variable namespace {
 variable pod {
   type = object({
     affinity = optional(object({
-      # affinity_type = string
       pod_anti_affinity = optional(object({
         required_during_scheduling_ignored_during_execution = optional(list(object({
           topology_key = string
@@ -154,6 +153,21 @@ variable pod {
               values = set(string)
             })), [])
           }), {})
+        })), [])
+        preferred_during_scheduling_ignored_during_execution = optional(list(object({
+          weight = optional(number, 100)
+          pod_affinity_term = object({
+            topology_key = string
+            namespaces = optional(set(string), [])
+            label_selector = optional(object({
+              match_labels = optional(map(string), {})
+              match_expressions = optional(list(object({
+                key = string
+                operator = string
+                values = set(string)
+              })), [])
+            }), {})
+          })
         })), [])
       }), {})
       #
@@ -172,6 +186,21 @@ variable pod {
               values = set(string)
             })), [])
           }), {})
+        })), [])
+        preferred_during_scheduling_ignored_during_execution = optional(list(object({
+          weight = optional(number, 100)
+          pod_affinity_term = object({
+            topology_key = string
+            namespaces = optional(set(string), [])
+            label_selector = optional(object({
+              match_labels = optional(map(string), {})
+              match_expressions = optional(list(object({
+                key = string
+                operator = string
+                values = set(string)
+              })), [])
+            }), {})
+          })
         })), [])
       }), {})
     }), {})
@@ -325,7 +354,7 @@ variable pod {
         }))
         seccomp_profile = optional(object({
           type = string
-        localhost_profile = optional(string)
+          localhost_profile = optional(string)
         }))
       }))
       /***
@@ -380,7 +409,7 @@ variable pod {
         }))
         seccomp_profile = optional(object({
           type = string
-        localhost_profile = optional(string)
+          localhost_profile = optional(string)
         }))
       }))
       volume_mounts = optional(list(object({
@@ -1070,19 +1099,51 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
                   for_each = var.pod.affinity.pod_anti_affinity.required_during_scheduling_ignored_during_execution
                   iterator = it
                   content {
-                    label_selector {
-                      match_labels = it.value.label_selector.match_labels
-                      dynamic "match_expressions" {
-                        for_each = it.value.label_selector.match_expressions
-                        iterator = it1
-                        content {
-                          key = it1.value.key
-                          operator = it1.value.operator
-                          values = it1.value.values
+                    topology_key = it.value.topology_key
+                    namespaces = it.value.namespaces
+                    dynamic "label_selector" {
+                      for_each = it.value.label_selector != null ? [it.value.label_selector] : []
+                      iterator = it1
+                      content {
+                        match_labels = it1.value.match_labels
+                        dynamic "match_expressions" {
+                          for_each = it1.value.match_expressions
+                          iterator = it2
+                          content {
+                            key = it2.value.key
+                            operator = it2.value.operator
+                            values = it2.value.values
+                          }
                         }
                       }
                     }
-                    topology_key = "kubernetes.io/hostname"
+                  }
+                }
+                dynamic "preferred_during_scheduling_ignored_during_execution" {
+                  for_each = var.pod.affinity.pod_anti_affinity.preferred_during_scheduling_ignored_during_execution
+                  iterator = it
+                  content {
+                    weight = it.value.weight
+                    pod_affinity_term {
+                      topology_key = it.value.pod_affinity_term.topology_key
+                      namespaces = it.value.pod_affinity_term.namespaces
+                      dynamic "label_selector" {
+                        for_each = it.value.pod_affinity_term.label_selector != null ? [it.value.pod_affinity_term.label_selector] : []
+                        iterator = it1
+                        content {
+                          match_labels = it1.value.match_labels
+                          dynamic "match_expressions" {
+                            for_each = it1.value.match_expressions
+                            iterator = it2
+                            content {
+                              key = it2.value.key
+                              operator = it2.value.operator
+                              values = it2.value.values
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
                 }
               }
@@ -1094,19 +1155,51 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
                   for_each = var.pod.affinity.pod_affinity.required_during_scheduling_ignored_during_execution
                   iterator = it
                   content {
-                    label_selector {
-                      match_labels = it.value.label_selector.match_labels
-                      dynamic "match_expressions" {
-                        for_each = it.value.label_selector.match_expressions
-                        iterator = it1
-                        content {
-                          key = it1.value.key
-                          operator = it1.value.operator
-                          values = it1.value.values
+                    topology_key = it.value.topology_key
+                    namespaces = it.value.namespaces
+                    dynamic "label_selector" {
+                      for_each = it.value.label_selector != null ? [it.value.label_selector] : []
+                      iterator = it1
+                      content {
+                        match_labels = it1.value.match_labels
+                        dynamic "match_expressions" {
+                          for_each = it1.value.match_expressions
+                          iterator = it2
+                          content {
+                            key = it2.value.key
+                            operator = it2.value.operator
+                            values = it2.value.values
+                          }
                         }
                       }
                     }
-                    topology_key = "kubernetes.io/hostname"
+                  }
+                }
+                dynamic "preferred_during_scheduling_ignored_during_execution" {
+                  for_each = var.pod.affinity.pod_affinity.preferred_during_scheduling_ignored_during_execution
+                  iterator = it
+                  content {
+                    weight = it.value.weight
+                    pod_affinity_term {
+                      topology_key = it.value.pod_affinity_term.topology_key
+                      namespaces = it.value.pod_affinity_term.namespaces
+                      dynamic "label_selector" {
+                        for_each = it.value.pod_affinity_term.label_selector != null ? [it.value.pod_affinity_term.label_selector] : []
+                        iterator = it1
+                        content {
+                          match_labels = it1.value.match_labels
+                          dynamic "match_expressions" {
+                            for_each = it1.value.match_expressions
+                            iterator = it2
+                            content {
+                              key = it2.value.key
+                              operator = it2.value.operator
+                              values = it2.value.values
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
                 }
               }
