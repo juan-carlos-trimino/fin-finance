@@ -42,6 +42,7 @@
 !.gitignore
 !Dockerfile-prod
 !LICENSE
+!postgres_restore_guide.md
 !README.md
 #
 !.github/
