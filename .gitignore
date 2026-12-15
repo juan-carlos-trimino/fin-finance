@@ -53,9 +53,11 @@ src/*
 !src/go.mod
 !src/go.sum
 !src/main.go
+!src/postgres_operations_runbook.md
 !src/psql-clean.txt
 !src/psql-list.txt
 !src/upgrade-pg.sh
+!src/verify-backup.sh
 #
 !src/concurrency/
 !src/concurrency/**

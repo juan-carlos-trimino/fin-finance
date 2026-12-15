@@ -235,8 +235,8 @@ variable job {
     # A temporary directory that shares a pod's lifetime.
     volume_empty_dir = optional(list(object({
       name = string
-      medium = optional(string)
-      size_limit = optional(string)
+      medium = optional(string, "")
+      size_limit = optional(string, null)
     })), [])
     volume_pv = optional(list(object({
       name = string
@@ -529,8 +529,8 @@ variable job_template {
     # A temporary directory that shares a pod's lifetime.
     volume_empty_dir = optional(list(object({
       name = string
-      medium = optional(string)
-      size_limit = optional(string)
+      medium = optional(string, "")
+      size_limit = optional(string, null)
     })), [])
     volume_pv = optional(list(object({
       name = string
@@ -544,6 +544,7 @@ variable persistent_volume_claims {
     name = string
     namespace = string
     labels = optional(map(string), {})
+    wait_until_bound = optional(bool, true)
     /***
     ReadWriteOnce (RWO) - Only a single NODE can mount the volume for reading and writing.
     ReadOnlyMany (ROX) - Multiple NODES can mount the volume for reading.
@@ -625,6 +626,7 @@ pods in the same namespace.
 ***/
 resource "kubernetes_persistent_volume_claim_v1" "pvc" {
   count = length(var.persistent_volume_claims)
+  wait_until_bound = var.persistent_volume_claims[count.index].wait_until_bound
   metadata {
     name = var.persistent_volume_claims[count.index].name
     namespace = var.persistent_volume_claims[count.index].namespace
@@ -958,6 +960,17 @@ resource "kubernetes_job_v1" "immediate_job" {
             name = it.value.name
             persistent_volume_claim {
               claim_name = it.value.claim_name
+            }
+          }
+        }
+        dynamic "volume" {
+          for_each = var.job.volume_empty_dir
+          iterator = it
+          content {
+            name = it.value.name
+            empty_dir {
+              medium     = it.value.medium
+              size_limit = it.value.size_limit
             }
           }
         }
@@ -1382,6 +1395,17 @@ resource "kubernetes_cron_job_v1" "cronjob" {
                 name = it.value.name
                 persistent_volume_claim {
                   claim_name = it.value.claim_name
+                }
+              }
+            }
+            dynamic "volume" {
+              for_each = var.job_template.volume_empty_dir
+              iterator = it
+              content {
+                name = it.value.name
+                empty_dir {
+                  medium     = it.value.medium
+                  size_limit = it.value.size_limit
                 }
               }
             }

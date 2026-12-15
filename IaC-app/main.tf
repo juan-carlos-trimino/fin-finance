@@ -1395,6 +1395,7 @@ module "fin-PostgresBackup" {
       "app" = var.app_name
       "db" = var.postgres_db_label
     }
+    wait_until_bound = false
     volume_mode = "Filesystem"
     # https://kubernetes.io/docs/concepts/storage/persistent-volumes/?ref=kodekloud.com#access-modes
     access_modes = ["ReadWriteOnce"]
