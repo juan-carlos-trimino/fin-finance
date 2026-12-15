@@ -92,7 +92,7 @@ kubectl exec -it fin-postgres-replica-0 -n finances -- psql -U postgres -d finan
 > - Never pass -t (TTY) when redirecting binary/custom dump stdout (>), or terminal line-ending translation (\n -> \r\n) will corrupt the .dump archive.
 > - Use pg_restore for custom-format .dump files (-Fc), and psql -f for plain-text .sql files.
 
-### Dump from Pod to Local Machine
+#### Dump from Pod to Local Machine
 
 ```
 # Custom compressed archive (.dump) — recommended
@@ -104,7 +104,7 @@ kubectl exec -i fin-postgres-master-0 -n finances -- \
   pg_dumpall -U postgres --globals-only > globals.sql
 ```
 
-### Copy Dump to Pod & Restore
+#### Copy Dump to Pod & Restore
 
 ```
 # 1. Copy local archive into the pod's writable /tmp directory
