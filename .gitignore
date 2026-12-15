@@ -54,8 +54,8 @@ src/*
 !src/go.sum
 !src/main.go
 !src/postgres_backup_verification.md
-!src/postgres_operations_runbook.md
 !src/postgres-backup-verification.sh
+!src/postgres-operations-runbook.md
 !src/psql-clean.txt
 !src/psql-list.txt
 !src/upgrade-pg.sh
