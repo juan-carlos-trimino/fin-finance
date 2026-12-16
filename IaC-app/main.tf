@@ -1378,7 +1378,7 @@ module "fin-PostgresBackup" {
     labels = {
       "app" = var.app_name
       "db" = var.postgres_db_label
-      "cron-job" = "${local.cronjob_postgres_backup}" # For pvc-inspector-pod.
+      "cron-job" = "${local.cronjob_postgres_backup}"
     }
     namespace = local.namespace
     restart_policy = "OnFailure"
