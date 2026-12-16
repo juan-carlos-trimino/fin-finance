@@ -53,7 +53,7 @@ src/*
 !src/go.mod
 !src/go.sum
 !src/main.go
-!src/postgres_backup_verification.md
+!src/postgres-backup-verification.md
 !src/postgres-backup-verification.sh
 !src/postgres-operations-runbook.md
 !src/psql-clean.txt
