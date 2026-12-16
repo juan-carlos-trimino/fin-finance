@@ -53,9 +53,11 @@ src/*
 !src/go.mod
 !src/go.sum
 !src/main.go
+!src/postgres-backup-localmachine.sh
 !src/postgres-backup-verification.md
 !src/postgres-backup-verification.sh
 !src/postgres-backup-operations-runbook.md
+!src/postgres-test-restore.sh
 !src/psql-clean.txt
 !src/psql-list.txt
 !src/upgrade-pg.sh

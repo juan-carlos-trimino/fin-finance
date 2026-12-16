@@ -36,7 +36,7 @@ chmod +x ./verify-backup.sh ./test-restore.sh ./download-backup.sh
 
 ---
 
-## 1. Structural Backup Verification (`verify-backup.sh`)
+## 1. Structural Backup Verification (`postgres-backup-verification.sh`)
 
 Spins up a read-only `pvc-inspector` pod, checks that `globals.sql` is non-empty, runs `pg_restore -l` on every `.dump` file in the target folder to validate archive headers and table of contents, and deletes the pod on exit via an `EXIT` trap.
 
@@ -44,13 +44,13 @@ Spins up a read-only `pvc-inspector` pod, checks that `globals.sql` is non-empty
 
 ```bash
 # Verify the latest backup folder
-./verify-backup.sh
+./postgres-backup-verification.sh
 
 # Verify a specific timestamped backup folder
-./verify-backup.sh 20261216_040044
+./postgres-backup-verification.sh 20261216_040044
 ```
 
-### Configurable Variables (`verify-backup.sh`)
+### Configurable Variables (`postgres-backup-verification.sh`)
 
 ```bash
 NAMESPACE="finances"
@@ -64,7 +64,7 @@ TARGET_DIR="${1:-}" # Pass a timestamp folder (e.g. 20261216_040044) as $1, or l
 
 ---
 
-## 2. End-to-End Scratch Restore Test (`test-restore.sh`)
+## 2. End-to-End Scratch Restore Test (`postgres-test-restore.sh`)
 
 Creates an isolated scratch database (`finances_restore_test`) on `fin-postgres-master-headless`, restores a `.dump` archive into it with `--no-owner --exit-on-error`, lists restored tables (`\dt *.*`), and drops the scratch database and deletes `pvc-inspector` on exit via an `EXIT` trap.
 
@@ -72,13 +72,13 @@ Creates an isolated scratch database (`finances_restore_test`) on `fin-postgres-
 
 ```bash
 # Test-restore the latest backup folder
-./test-restore.sh
+./postgres-test-restore.sh
 
 # Test-restore a specific timestamped backup folder
-./test-restore.sh 20261216_040044
+./postgres-test-restore.sh 20261216_040044
 ```
 
-### Configurable Variables (`test-restore.sh`)
+### Configurable Variables (`postgres-test-restore.sh`)
 
 ```bash
 NAMESPACE="finances"
@@ -187,7 +187,7 @@ pg_restore -h fin-postgres-master-headless -U postgres -d <user_db> \
 
 ---
 
-## 4. Download Backups to Local Machine (`download-backup.sh`)
+## 4. Download Backups to Local Machine (`postgres-backup-localmachine.sh`)
 
 Checks that no backup job is actively running, mounts `postgres-backup-pvc` read-only via `pvc-inspector`, copies the requested backup directory (or all backups) to your local workstation with `kubectl cp`, and deletes `pvc-inspector` on exit via an `EXIT` trap.
 
@@ -195,19 +195,19 @@ Checks that no backup job is actively running, mounts `postgres-backup-pvc` read
 
 ```bash
 # Download latest backup folder into current directory (.)
-./download-backup.sh
+./postgres-backup-localmachine.sh
 
 # Download a specific backup folder into current directory (.)
-./download-backup.sh 20261216_040044
+./postgres-backup-localmachine.sh 20261216_040044
 
 # Download a specific backup folder into ./backups-local
-./download-backup.sh 20261216_040044 ./backups-local
+./postgres-backup-localmachine.sh 20261216_040044 ./backups-local
 
 # Download all backup folders from the PVC into ./backups-local
-./download-backup.sh all ./backups-local
+./postgres-backup-localmachine.sh all ./backups-local
 ```
 
-### Configurable Variables (`download-backup.sh`)
+### Configurable Variables (`postgres-backup-localmachine.sh`)
 
 ```bash
 NAMESPACE="finances"
