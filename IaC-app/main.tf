@@ -290,7 +290,8 @@ module "fin-finances" {  # Using emptyDir.
         POSTGRES_APP_NAME = var.app_name
       }
       env_from_secrets = [
-        "postgres-secret"
+        "postgres-secret",
+        "redis-secret"
       ]
       # You should always define a liveness probe. Keep probes light.
       liveness_probe = [{
@@ -372,6 +373,10 @@ module "fin-finances" {  # Using emptyDir.
       ]
       image = var.busybox
       image_pull_policy = "IfNotPresent"
+      resources = {  # QoS - Guaranteed
+        limits_cpu = "150m"
+        limits_memory = "300Mi"
+      }
       security_context = {
         run_as_non_root = false
         run_as_user = 0
@@ -402,6 +407,10 @@ module "fin-finances" {  # Using emptyDir.
         echo "Redis and Postgres are ready!"
         EOT
       ]
+      resources = {  # QoS - Guaranteed
+        limits_cpu = "150m"
+        limits_memory = "300Mi"
+      }
       security_context = {
         allow_privilege_escalation = false
         privileged = false
@@ -509,7 +518,7 @@ module "fin-finances" {  # Using emptyDir.
       POSTGRES_PASSWORD = var.postgres_password
       POSTGRES_PATH_ADMIN_SCRIPT = var.postgres_path_admin_scripts
       POSTGRES_ADMIN_USER = var.postgres_admin_user
-      POSTGRES_ADMIN_PASSWORD = var.postgres_admin_user
+      POSTGRES_ADMIN_PASSWORD = var.postgres_admin_password
       POSTGRES_ADMIN_DB = var.postgres_admin_db
       POSTGRES_SERVICE = local.svc_postgres_master
       POSTGRES_SSLMODE = var.postgres_sslmode
@@ -768,6 +777,10 @@ module "fin-PostgresMaster" {
       ]
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
+      resources = {  # QoS - Guaranteed
+        limits_cpu = "300m"
+        limits_memory = "1Gi"
+      }
       security_context = {
         run_as_user = 0
         run_as_group = 0
@@ -1114,6 +1127,10 @@ module "fin-PostgresReplica" {
       ]
       image = var.postgres_image_tag
       image_pull_policy = "IfNotPresent"
+      resources = {  # QoS - Guaranteed
+        limits_cpu = "100m"
+        limits_memory = "256Mi"
+      }
       security_context = {
         run_as_user = 0
         run_as_group = 0
@@ -1528,8 +1545,6 @@ module "fin-PostgresBackup" {
   } : null
 }
 
-
-
 module "fin-Redis" {
   count = var.k8s_crds ? 0 : 1
   # Specify the location of the module, which contains the file main.tf.
@@ -1545,6 +1560,7 @@ module "fin-Redis" {
   replicas = 1
   image_tag = var.redis_image_tag
   deployment_name = local.redis_deployment
+  # The app uses Redis strictly as a cache (where a temporary cache miss falls back to Postgres), max_surge = 1 is fine.
   strategy = {
     type = "RollingUpdate"
     max_surge = 1
@@ -1556,14 +1572,28 @@ module "fin-Redis" {
   pod = {
     container = [{
       name = "${local.redis_deployment}-container"
+      env_from_secrets = [
+        "redis-secret"
+      ]
       /***
-      Because we have read_only_root_filesystem = true, Redis will fail to start if it tries to write its AOF/RDB files to /data
-      (its default directory).
+      Because we have read_only_root_filesystem = true, Redis changes its working directory (chdir) to --dir on startup and checks
+      write permissions there. Without --dir /redis, Redis defaults to /data, which is read-only and will cause startup warnings or
+      failures depending on the image entrypoint.
 
-      Since we mounted our volume to /wsf_data_dir/redis, add --dir /wsf_data_dir/redis to our args so Redis writes directly to
-      our writable persistent mount.
+      Because volume_empty_dir wipes all data whenever the pod restarts or reschedules, writing Append-Only Files (--appendonly yes)
+      adds unnecessary disk I/O and can eventually fill up the node's ephemeral storage; disable AOF and RDB snapshots so Redis
+      runs purely in memory.
+
+      We set limits_memory = "1Gi". If Redis fills all 1Gi, Kubernetes will OOMKill the container. Set --maxmemory to roughly
+      75–80% of the container limit (e.g., 768mb) with an eviction policy so Redis evicts old keys cleanly instead of crashing.
+
+      Using exec redis-server ... ensures redis-server replaces /bin/sh as PID 1 so it receives SIGTERM directly from Kubernetes
+      during pod shutdown.
       ***/
-      args = ["--appendonly", "yes", "--dir", "/redis"]
+      command = ["/bin/sh", "-c"]
+      args = [
+        "exec redis-server --dir /redis --appendonly no --save \"\" --maxmemory 768mb --maxmemory-policy allkeys-lru --requirepass \"$REDIS_PASSWORD\""
+      ]
       image = var.redis_image_tag
       image_pull_policy = "IfNotPresent"
       liveness_probe = [{
@@ -1573,9 +1603,7 @@ module "fin-Redis" {
         failure_threshold = 3  # Number of consecutive failures before marking unready.
         success_threshold = 1
         exec = {
-          command = ["/bin/sh", "-c", "redis-cli ping"]
-          # To enforce a Redis password.
-          # command = ["/bin/sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" ping"]
+          command = ["/bin/sh", "-c", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping"]
         }
       }]
       readiness_probe = [{
@@ -1585,11 +1613,11 @@ module "fin-Redis" {
         failure_threshold = 3
         success_threshold = 1
         exec = {
-          command = ["/bin/sh", "-c", "redis-cli ping"]
+          command = ["/bin/sh", "-c", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping"]
         }
       }]
       resources = {  # QoS - Guaranteed
-        limits_cpu = "450m"
+        limits_cpu = "250m"
         limits_memory = "1Gi"
       }
       security_context = {
@@ -1597,6 +1625,8 @@ module "fin-Redis" {
         privileged = false
         read_only_root_filesystem = true
       }
+      # Even with persistence off, give volume_empty_dir a size_limit (e.g., "256Mi") so temporary files cannot exhaust node disk
+      # space.
       volume_mounts = [{
         name = "redis"
         mount_path = "/redis"
@@ -1613,11 +1643,26 @@ module "fin-Redis" {
     }
     volume_empty_dir = [{
       name = "redis"
+      size_limit = "256Mi"
     }]
   }
   #############
   # Resources #
   #############
+  secrets = [{
+    name = "redis-secret"
+    namespace = local.namespace
+    labels = {
+      "app" = var.app_name
+      "redis" = var.redis_db_label
+    }
+    # Plain-text data.
+    data = {
+      REDIS_PASSWORD = var.redis_password
+    }
+    type = "Opaque"
+    immutable = true
+  }]
   service = {
     name = local.svc_redis
     namespace = local.namespace
@@ -1637,119 +1682,6 @@ module "fin-Redis" {
 
 
 
-/***
-You do NOT need a PersistentVolume (PV) for Redis -- PostgreSQL is already your source of truth, and your application is built
-with a classic read-through/write-through cache pattern.
-***/
-module "fin-Redis-StatefulSet" {
-  count = var.k8s_crds ? 0 : /*1*/0
-  # Specify the location of the module, which contains the file main.tf.
-  source = "./modules/statefulset"
-  #
-  labels = {
-    "app" = var.app_name
-    "redis" = var.redis_db_label
-  }
-  namespace = local.namespace
-  replicas = 1
-  statefulset_name = local.redis_statefulset
-  update_strategy = {
-    type = "RollingUpdate"
-  }
-  #######
-  # Pod #
-  #######
-  pod = {
-    container = [{
-      name = "${local.redis_statefulset}-container"
-      /***
-      Because we have read_only_root_filesystem = true, Redis will fail to start if it tries to write its AOF/RDB files to /data
-      (its default directory).
-
-      Since we mounted our volume to /wsf_data_dir/redis, add --dir /wsf_data_dir/redis to our args so Redis writes directly to
-      our writable persistent mount.
-      ***/
-      args = ["--appendonly", "yes", "--dir", "/redis"]
-      image = var.redis_image_tag
-      image_pull_policy = "IfNotPresent"
-      liveness_probe = [{
-        initial_delay_seconds = 30  # Delay before the first probe.
-        period_seconds = 10  # How often to perform the probe.
-        timeout_seconds = 3  # Timeout for the probe command.
-        failure_threshold = 3  # Number of consecutive failures before marking unready.
-        success_threshold = 1
-        exec = {
-          command = ["/bin/sh", "-c", "redis-cli ping"]
-          # To enforce a Redis password.
-          # command = ["/bin/sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" ping"]
-        }
-      }]
-      readiness_probe = [{
-        initial_delay_seconds = 5
-        period_seconds = 5
-        timeout_seconds = 3
-        failure_threshold = 3
-        success_threshold = 1
-        exec = {
-          command = ["/bin/sh", "-c", "redis-cli ping"]
-        }
-      }]
-      resources = {  # QoS - Guaranteed
-        limits_cpu = "450m"
-        limits_memory = "1Gi"
-      }
-      security_context = {
-        allow_privilege_escalation = false
-        privileged = false
-        read_only_root_filesystem = true
-      }
-      volume_mounts = [{
-        name = "redis"
-        mount_path = "/redis"
-        read_only = false
-      }]
-    }]
-    # Ensure that the non-root user running the container has the necessary group permissions to
-    # access files in mounted volumes.
-    security_context = {
-      fs_group = 1100
-      run_as_non_root = true
-      run_as_user = 1100
-      run_as_group = 1100
-    }
-  }
-  #############
-  # Resources #
-  #############
-  volume_claim_templates = [{
-    name = "redis"
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-    }
-    volume_mode = "Filesystem"
-    access_modes = ["ReadWriteOnce"]
-    # The minimum amount of persistent storage that a PVC can request is 50GB. If the request is
-    # for less than 50GB, the request is rounded up to 50GB.
-    storage = "50Gi"
-    storage_class_name = "oci-bv"
-  }]
-  service = {
-    name = local.svc_redis_statefulset
-    namespace = local.namespace
-    labels = {
-      "app" = var.app_name
-      "redis" = var.redis_db_label
-    }
-    ports = [{
-      name = "redis"
-      service_port = 6379
-      target_port = 6379
-      protocol = "TCP"
-    }]
-    type = "ClusterIP"
-  }
-}
 
     /***
     In Terraform, both << and <<- are used to define heredoc strings, which are multi-line string

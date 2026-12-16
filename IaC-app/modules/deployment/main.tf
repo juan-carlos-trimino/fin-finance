@@ -275,23 +275,26 @@ variable pod {
       })), [])
       /***
       Quality of Service (QoS) classes for pods:
-      (1) BestEffort (lowest priority) - It's assigned to pods that do not have any requests or limits
-          set at all (in any of their containers).
-      (2) Burstable - Pods have some lower-bound resource guarantees based on the request, but do not
-          require a specific limit. A Pod is given a QoS class of Burstable if:
+      (1) BestEffort (lowest priority) - It's assigned to pods that do not have any requests or limits set at all (in any of
+          their containers).
+      (2) Burstable - Pods have some lower-bound resource guarantees based on the request, but do not require a specific limit.
+          A Pod is given a QoS class of Burstable if:
           * The Pod does not meet the criteria for QoS class Guaranteed.
           * At least one Container in the Pod has a memory or CPU request or limit.
-      (3) Guaranteed (highest priority) - It's assigned to pods whose containers' requests are equal to
-          the limits for all resources (for each container in the pod). For a pod's class to be
+      (3) Guaranteed (highest priority) - It's assigned to pods whose containers' requests are equal to the limits for all
+          resources (for each container in the pod). For a pod's class to be
           Guaranteed, three things need to be true:
           * Requests and limits need to be set for both CPU and memory.
           * They need to be set for each container.
-          * They need to be equal; the limit needs to match the request for each resource in each
-            container.
-      If a Container specifies its own memory limit, but does not specify a memory request, Kubernetes
-      automatically assigns a memory request that matches the limit. Similarly, if a Container
-      specifies its own CPU limit, but does not specify a CPU request, Kubernetes automatically assigns
-      a CPU request that matches the limit.
+          * They need to be equal; the limit needs to match the request for each resource in each container.
+      If a Container specifies its own memory limit, but does not specify a memory request, Kubernetes automatically assigns a
+      memory request that matches the limit. Similarly, if a Container specifies its own CPU limit, but does not specify a CPU
+      request, Kubernetes automatically assigns a CPU request that matches the limit.
+
+      To verify the QoS anytime, use: kubectl get pod <pod-name> -n finances -o jsonpath='{.status.qosClass}{"\n"}'
+      To see what Kubernetes actually received on the pod, run:
+        kubectl get pod <pod-name> -n finances -o jsonpath='{.spec.containers[*].resources}{"\n"}'
+
       ***/
       resources = optional(object({
         requests_cpu = optional(string)
@@ -354,6 +357,12 @@ variable pod {
       env = optional(map(any), {})
       # Passing all entries of a ConfigMap as environment variables at once (envFrom).
       env_from_secrets = optional(list(string), [])
+      resources = optional(object({
+        requests_cpu = optional(string)
+        requests_memory = optional(string)
+        limits_cpu = optional(string)
+        limits_memory = optional(string)
+      }), {})
       security_context = optional(object({
         allow_privilege_escalation = optional(bool)
         capabilities = optional(object({
@@ -1188,6 +1197,19 @@ resource "kubernetes_deployment_v1" "stateless" {
                     type = it.value.security_context.seccomp_profile.type
                     localhost_profile = it.value.security_context.seccomp_profile.localhost_profile
                   }
+                }
+              }
+            }
+            dynamic "resources" {
+              for_each = it.value.resources == {} ? [] : [1]
+              content {
+                requests = {
+                  cpu = it.value.resources.requests_cpu
+                  memory = it.value.resources.requests_memory
+                }
+                limits = {
+                  cpu = it.value.resources.limits_cpu
+                  memory = it.value.resources.limits_memory
                 }
               }
             }

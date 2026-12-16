@@ -383,6 +383,12 @@ variable pod {
       # Passing all entries of a ConfigMap as environment variables at once (envFrom).
       env_from_config_map = optional(list(string), [])
       env_from_secrets = optional(list(string), [])
+      resources = optional(object({
+        requests_cpu = optional(string)
+        requests_memory = optional(string)
+        limits_cpu = optional(string)
+        limits_memory = optional(string)
+      }), {})
       security_context = optional(object({
         allow_privilege_escalation = optional(bool)
         capabilities = optional(object({
@@ -1053,8 +1059,8 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
   spec {
     /***
     The name of the service that governs this StatefulSet.
-    This service must exist before the StatefulSet and is responsible for the network identity of
-    the set. Pods get DNS/hostnames that follow the pattern:
+    This service must exist before the StatefulSet and is responsible for the network identity of the set. Pods get DNS/hostnames
+    that follow the pattern:
       pod-name.service-name.namespace.svc.cluster.local.
     ***/
     service_name = var.service.name
@@ -1071,9 +1077,8 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
     # The desired number of pods that should be running.
     replicas = var.replicas
     /***
-    Pod Selector - You must set the .spec.selector field of a StatefulSet to match the labels of
-    its .spec.template.metadata.labels. Failing to specify a matching Pod Selector will result in
-    a validation error during StatefulSet creation.
+    Pod Selector - You must set the .spec.selector field of a StatefulSet to match the labels of its .spec.template.metadata.labels.
+    Failing to specify a matching Pod Selector will result in a validation error during StatefulSet creation.
     ***/
     selector {
       match_labels = {
@@ -1209,15 +1214,13 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
         termination_grace_period_seconds = var.pod.termination_grace_period_seconds
         service_account_name = var.service_account == null ? "default" : var.service_account.name
         /***
-        By default, the default-token Secret is mounted into every container, but you can
-        disable that in each pod by setting the automountServiceAccountToken field in the pod spec
-        to false or by setting it to false on the service account the pod is using.
+        By default, the default-token Secret is mounted into every container, but you can disable that in each pod by setting the
+        automountServiceAccountToken field in the pod spec to false or by setting it to false on the service account the pod is using.
         ***/
         automount_service_account_token = var.pod.automount_service_account_token
         restart_policy = var.pod.restart_policy
         /***
-        Security context options at the pod level serve as a default for all the pod's containers
-        but can be overridden at the container level.
+        Security context options at the pod level serve as a default for all the pod's containers but can be overridden at the container level.
         ***/
         dynamic "security_context" {
           for_each = var.pod.security_context == {} ? [] : [1]
@@ -1277,8 +1280,7 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
           }
         }
         # These containers are run during pod initialization.
-        # An Init Container in K8s exists within the same Pod and therefore operates within the
-        # same namespace as the Pod it belongs to.
+        # An Init Container in K8s exists within the same Pod and therefore operates within the same namespace as the Pod it belongs to.
         dynamic "init_container" {
           for_each = var.pod.init_container
           iterator = it
@@ -1347,6 +1349,19 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
                 }
               }
             }
+            dynamic "resources" {
+              for_each = it.value.resources == {} ? [] : [1]
+              content {
+                requests = {
+                  cpu = it.value.resources.requests_cpu
+                  memory = it.value.resources.requests_memory
+                }
+                limits = {
+                  cpu = it.value.resources.limits_cpu
+                  memory = it.value.resources.limits_memory
+                }
+              }
+            }
             dynamic "volume_mount" {
               for_each = it.value.volume_mounts
               iterator = it1
@@ -1398,10 +1413,9 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
               }
             }
             /***
-            In K8s, envFrom with secretRef is a method used to inject all key-value pairs from a
-            specified Kubernetes Secret as environment variables into a container within a Pod.
-            This differs from secretKeyRef which allows for the selection of specific keys from a
-            Secret to be injected as environment variables.
+            In K8s, envFrom with secretRef is a method used to inject all key-value pairs from a specified Kubernetes Secret as
+            environment variables into a container within a Pod. This differs from secretKeyRef which allows for the selection of
+            specific keys from a Secret to be injected as environment variables.
             ***/
             dynamic "env_from" {
               for_each = it.value.env_from_secrets
@@ -1415,9 +1429,8 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
             image = it.value.image
             image_pull_policy = it.value.image_pull_policy
             /***
-            Security settings that you specify for a container apply only to the individual
-            container, and they override settings made at the Pod level when there is overlap.
-            Container settings do not affect the Pod's Volumes.
+            Security settings that you specify for a container apply only to the individual container, and they override settings
+            made at the Pod level when there is overlap. Container settings do not affect the Pod's Volumes.
             ***/
             dynamic "security_context" {
               for_each = it.value.security_context == {} ? [] : [1]
@@ -1454,12 +1467,11 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
               }
             }
             /***
-            Specifying ports in the pod definition is purely informational. Omitting them has no
-            effect on whether clients can connect to the pod through the port or not. If the
-            container is accepting connections through a port bound to the 0.0.0.0 address, other
-            pods can always connect to it, even if the port isn't listed in the pod spec
-            explicitly. Nonetheless, it is good practice to define the ports explicitly so that
-            everyone using the cluster can quickly see what ports each pod exposes.
+            Specifying ports in the pod definition is purely informational. Omitting them has no effect on whether clients can
+            connect to the pod through the port or not. If the container is accepting connections through a port bound to the
+            0.0.0.0 address, other pods can always connect to it, even if the port isn't listed in the pod spec explicitly.
+            Nonetheless, it is good practice to define the ports explicitly so that everyone using the cluster can quickly see
+            what ports each pod exposes.
             ***/
             dynamic "port" {
               for_each = var.service.ports
@@ -1530,10 +1542,9 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
               }
             }
             /***
-            Liveness probes keep pods healthy by killing unhealthy containers and replacing them
-            with new healthy containers; readiness probes ensure that only pods with containers
-            that are ready to serve requests receive them. Unlike liveness probes, if a container
-            fails the readiness check, it won't be killed or restarted.
+            Liveness probes keep pods healthy by killing unhealthy containers and replacing them with new healthy containers;
+            readiness probes ensure that only pods with containers that are ready to serve requests receive them. Unlike liveness
+            probes, if a container fails the readiness check, it won't be killed or restarted.
             ***/
             dynamic "readiness_probe" {
               for_each = it.value.readiness_probe
@@ -1609,15 +1620,12 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
                 name = it1.value.name
                 mount_path = it1.value.mount_path
                 /***
-                When you mount a volume as a directory, you are hiding any files that are stored in
-                the directory located inside the container image. In general, this is what happens in
-                Linux when you mount a filesystem into a non-empty directory. The directory will only
-                contain the files from the mounted filesystem, and the original files in that
-                directory are inaccessible for as long as the filesystem is mounted. To add
-                individual files into an existing directory without hiding existing files stored in
-                it, you use the subPath property on the volumeMount as doing so allows you to mount a
-                single file or a single directory from the volume instead of mounting the whole
-                volume.
+                When you mount a volume as a directory, you are hiding any files that are stored in the directory located inside
+                the container image. In general, this is what happens in Linux when you mount a filesystem into a non-empty
+                directory. The directory will only contain the files from the mounted filesystem, and the original files in that
+                directory are inaccessible for as long as the filesystem is mounted. To add individual files into an existing
+                directory without hiding existing files stored in it, you use the subPath property on the volumeMount as doing so
+                allows you to mount a single file or a single directory from the volume instead of mounting the whole volume.
                 ***/
                 sub_path = it1.value.sub_path
                 read_only = it1.value.read_only
@@ -1628,16 +1636,14 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
         /***
         Set volumes at the Pod level, then mount them into containers inside that Pod.
 
-        By default, K8s emptyDir volumes are created with root:root ownership and 750
-        permissions. This means that the directory created by K8s for the emptyDir volume is
-        owned by the root user and group, which translates to read-write-execute permissions for
-        the owner (root), read-execute permissions for the group, and no permissions for others.
-        (For directories, execute permission is required to access the contents of the
-        directory.)
-        In many cases, especially when running containers as non-root users, this default
-        ownership can lead to permission issues when containers try to write to the emptyDir
-        volume. To address this, you might need to adjust the ownership and permissions of the
-        emptyDir volume or consider using other volume types or approaches.
+        By default, K8s emptyDir volumes are created with root:root ownership and 750 permissions. This means that the directory
+        created by K8s for the emptyDir volume is owned by the root user and group, which translates to read-write-execute
+        permissions for the owner (root), read-execute permissions for the group, and no permissions for others. (For directories,
+        execute permission is required to access the contents of the directory.)
+
+        In many cases, especially when running containers as non-root users, this default ownership can lead to permission issues
+        when containers try to write to the emptyDir volume. To address this, you might need to adjust the ownership and permissions
+        of the emptyDir volume or consider using other volume types or approaches.
         ***/
         dynamic "volume" {
           for_each = var.pod.volume_empty_dir
@@ -1651,20 +1657,17 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
           }
         }
         /***
-        Volumes are defined as a part of a pod and share the same lifecycle as the pod. That is, a
-        volume is created when the pod is started and is destroyed when the pod is deleted; a
-        volume's contents will persist across container restarts. After a container is restarted,
-        the new container can use all the files that were written to the volume by previous
-        containers. Furthermore, if a pod contains multiple containers, the volume can be used by
-        all of them at once.
+        Volumes are defined as a part of a pod and share the same lifecycle as the pod. That is, a volume is created when the pod
+        is started and is destroyed when the pod is deleted; a volume's contents will persist across container restarts. After a
+        container is restarted, the new container can use all the files that were written to the volume by previous containers.
+        Furthermore, if a pod contains multiple containers, the volume can be used by all of them at once.
 
-        A configMap volume will expose each entry of the ConfigMap as a file. The process running
-        in the container can obtain the entry's value by reading the contents of the file.
+        A configMap volume will expose each entry of the ConfigMap as a file. The process running in the container can obtain the
+        entry's value by reading the contents of the file.
 
-        While a ConfigMap is typically mounted directly as a read-only volume, it is possible to
-        make its contents writable within a Pod by copying them into an emptyDir volume using an
-        initContainer. This is often necessary for applications that require modifying their
-        configuration files during runtime.
+        While a ConfigMap is typically mounted directly as a read-only volume, it is possible to make its contents writable within
+        a Pod by copying them into an emptyDir volume using an initContainer. This is often necessary for applications that require
+        modifying their configuration files during runtime.
         ***/
         dynamic "volume" {
           for_each = var.pod.volume_config_map
@@ -1708,9 +1711,8 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
     }
     /***
     This template will be used to create a PersistentVolumeClaim for each pod.
-    Since PersistentVolumes are cluster-level resources, they do not belong to any namespace, but
-    PersistentVolumeClaims can only be created in a specific namespace; they can only be used by
-    pods in the same namespace.
+    Since PersistentVolumes are cluster-level resources, they do not belong to any namespace, but PersistentVolumeClaims can only
+    be created in a specific namespace; they can only be used by pods in the same namespace.
     ***/
     dynamic "volume_claim_template" {
       for_each = var.volume_claim_templates
@@ -1740,8 +1742,8 @@ resource "kubernetes_stateful_set_v1" "stateful_set" {
 }
 
 /***
-A headless service is a K8s service that does not have a cluster IP address. Instead, it provides
-DNS records for the pods in the stateful set.
+A headless service is a K8s service that does not have a cluster IP address. Instead, it provides DNS records for the pods in the
+stateful set.
 ***/
 resource "kubernetes_service_v1" "headless_service" {
   metadata {

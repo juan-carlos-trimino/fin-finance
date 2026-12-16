@@ -36,6 +36,7 @@ func InitEnvDefaults() error {
     "POSTGRES_CONNECT_TIMEOUT": "4",
     "POSTGRES_APP_NAME": "terminal",
     "REDIS_SERVICE": "localhost:6379",
+    "REDIS_PASSWORD": "redis_test",
     "PPROF": "false",
     "PREVENT_PROBES_OUTPUT": "false",
     "RUNNING_K8S": "false",

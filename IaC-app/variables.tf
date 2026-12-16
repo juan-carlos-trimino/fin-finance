@@ -392,13 +392,19 @@ variable postgres_admin_db {
 # Redis #
 #########
 variable redis_image_tag {
-  type = string
   default = "docker.io/library/redis:7-alpine"
+  type = string
 }
 
 variable redis_db_label {
-  type = string
   default = "redis"
+  type = string
+}
+
+variable redis_password {
+  default = "<required>"
+  sensitive = true
+  type = string
 }
 
 ######################################

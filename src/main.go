@@ -219,7 +219,7 @@ func main() {
   sess.GetRedisClient(&redis.Options{
     Addr: config.GetEnv[string]("REDIS_SERVICE"),  //Redis Server address.
     DB: 0,  //Default DB.
-    Password: "",  //No password for local development.
+    Password: config.GetEnv[string]("REDIS_PASSWORD"),  //No password for local development.
     //Assign a custom name to the connection, making debugging easier when running CLIENT LIST on the Redis server.
     ClientName: "redis-finances",
     DialTimeout: 5 * time.Second,  //Maximum time allowed to establish a new TCP socket connection.
