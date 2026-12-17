@@ -8,8 +8,6 @@ locals {
   issuer_name = "le-acme-issuer"
   tls_store = "default"
   tls_options = "tlsoptions"
-  # If var.k8s_crds=true, we are running Phase 1 (creating the CRDs).
-  create_traefik_resources = var.reverse_proxy && !var.k8s_crds
   ##################
   # Ingress Routes #
   ##################
@@ -54,14 +52,14 @@ module "traefik" {
   source = "./modules/traefik/traefik"
   app_name = var.app_name
   namespace = local.namespace
-  chart_version = "v36.1.0"  # Released: 2025-06-11.
+  chart_version = var.traefik_crd_version
   api_auth_token = var.traefik_dns_api_token
-  timeout = var.helm_traefik_timeout_seconds
+  load_balancer_ip = var.traefik_reserved_ip
   service_name = local.svc_traefik
 }
 
 module "middleware-gateway-basic-auth" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-gateway-basic-auth"
   app_name = var.app_name
   namespace = local.namespace
@@ -71,7 +69,7 @@ module "middleware-gateway-basic-auth" {
 }
 
 module "middleware-dashboard-basic-auth" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-dashboard-basic-auth"
   app_name = var.app_name
   namespace = local.namespace
@@ -82,7 +80,7 @@ module "middleware-dashboard-basic-auth" {
 }
 
 module "middleware-compress" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-compress"
   app_name = var.app_name
   namespace = local.namespace
@@ -90,7 +88,7 @@ module "middleware-compress" {
 }
 
 module "middleware-rate-limit" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-rate-limit"
   app_name = var.app_name
   namespace = local.namespace
@@ -101,7 +99,7 @@ module "middleware-rate-limit" {
 }
 
 module "middleware-security-headers" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-security-headers"
   app_name = var.app_name
   namespace = local.namespace
@@ -109,7 +107,7 @@ module "middleware-security-headers" {
 }
 
 module "middleware-redirect-https" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-redirect-https"
   app_name = var.app_name
   namespace = local.namespace
@@ -117,7 +115,7 @@ module "middleware-redirect-https" {
 }
 
 module "tlsstore" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/tlsstore"
   app_name = var.app_name
   namespace = "default"
@@ -126,7 +124,7 @@ module "tlsstore" {
 }
 
 module "tlsoptions" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/tlsoptions"
   app_name = var.app_name
   namespace = local.namespace
@@ -134,7 +132,7 @@ module "tlsoptions" {
 }
 
 module "ingress-route" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/ingress-route"
   app_name = var.app_name
   namespace = local.namespace
@@ -157,32 +155,37 @@ module "ingress-route" {
 ###################################################################################################
 # cert manager                                                                                    #
 ###################################################################################################
+/***
+Because cert-manager handles the ACME lifecycle and saves everything into Kubernetes Secrets (le-acme-private-key and
+le-secret-cert), Traefik is completely stateless and safe to run with persistence.enabled: false. That is, for normal pod
+restarts, node reboots, or Traefik upgrades, your production certificates are completely safe, because Kubernetes stores
+le-secret-cert and le-acme-private-key in the cluster's control plane database (etcd), which OCI manages and persists
+independently of your worker nodes and Traefik pods.
+***/
 module "cert-manager" {
   count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/cert-manager/cert-manager"
   namespace = local.namespace
-  chart_version = "1.18.0"
+  chart_version = var.cert_manager_version
   service_name = "fin-cert-manager"
 }
 
 module "acme-issuer" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/cert-manager/acme-issuer"
   app_name = var.app_name
   namespace = local.namespace
   issuer_name = local.issuer_name
   acme_email = var.traefik_le_email
-  # Let's Encrypt has two different services, one for staging (letsencrypt-staging) and one for
-  # production (letsencrypt-prod).
-  acme_server = "https://acme-staging-v02.api.letsencrypt.org/directory"
-  # acme_server = "https://acme-v02.api.letsencrypt.org/directory"
+  # Let's Encrypt has two different services, one for staging (letsencrypt-staging) and one for production (letsencrypt-prod).
+  acme_server = var.prod_cert ? "https://acme-v02.api.letsencrypt.org/directory" : "https://acme-staging-v02.api.letsencrypt.org/directory"
   dns_names = ["trimino.xyz", "www.trimino.xyz"]
   # Digital Ocean token requires base64 encoding.
   traefik_dns_api_token = var.traefik_dns_api_token
 }
 
 module "certificate" {
-  count = local.create_traefik_resources ? 1 : 0
+  count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/cert-manager/certificates"
   app_name = var.app_name
   namespace = local.namespace
@@ -220,7 +223,6 @@ If the deployment has multiple replicas, the failure manifests itself the minute
 during deployment. In this case, the application will not be deployed; the issue is the same as with the single replica.
 ***/
 module "fin-finances" {  # Using emptyDir.
-  count = !var.k8s_crds ? 1 : 0
   depends_on = [
     module.fin-PostgresMaster,
     module.fin-Redis
@@ -556,7 +558,6 @@ module "fin-finances" {  # Using emptyDir.
 }
 
 module "fin-PostgresMaster" {
-  count = !var.k8s_crds ? 1 : 0
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/statefulset"
   #
@@ -930,7 +931,6 @@ module "fin-PostgresMaster" {
 }
 
 module "fin-PostgresReplica" {
-  count = !var.k8s_crds ? 1 : 0
   depends_on = [
     module.fin-PostgresMaster
   ]
@@ -1285,7 +1285,6 @@ In the ./modules/cronjob module, cron_job + job_template work together to create
 job creates a separate, one-off immediate Job that runs as soon as you execute terraform apply.
 ***/
 module "fin-PostgresBackup" {
-  count = !var.k8s_crds ? 1 : 0
   depends_on = [
     module.fin-PostgresMaster,
     module.fin-PostgresReplica
@@ -1546,7 +1545,6 @@ module "fin-PostgresBackup" {
 }
 
 module "fin-Redis" {
-  count = var.k8s_crds ? 0 : 1
   # Specify the location of the module, which contains the file main.tf.
   source = "./modules/deployment"
   dir_path = ".."

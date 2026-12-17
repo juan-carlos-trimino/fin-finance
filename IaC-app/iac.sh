@@ -23,24 +23,28 @@ set -euo pipefail
 display_help() {
   printf 'Usage: %s <deploy|destroy> [OPTIONS]\n\n' "$0"
   printf "Commands:\n"
-  printf "  deploy                  Plan or apply changes to the infrastructure\n"
-  printf "  destroy                 Destroy the managed infrastructure\n\n"
+  printf "  deploy                    Plan or apply changes to the infrastructure\n"
+  printf "  destroy                   Destroy the managed infrastructure\n\n"
   printf "Options:\n"
-  printf "  -p, --plan              Run terraform plan (deploy only)\n"
-  printf "  -a, --apply             Run terraform apply (default for deploy)\n"
-  printf "                          terraform plan and terraform apply require the exact same input variables\n"
-  printf "  -b, --build             Build the image (deploy only)\n"
-  printf "  -n, --no-build          Use an image from the repo (deploy only)\n"
-  printf "                          (The image has to exist in the repo)\n"
-  printf "  -c, --purge-cert-crds   Delete cluster-wide cert-manager CRDs after destroy (destroy only)\n"
-  printf "                          (WARNING: Removes all Certificates/Issuers across the cluster;\n"
-  printf "                          use only when decommissioning a single-purpose cluster)\n"
-  printf "  -f, --pprof             If present, pprof is enabled (deploy only)\n"
-  printf "                          (If not present, pprof is disabled)\n"
-  printf "  -g, --gateway           If present, use a reverse proxy (deploy only)\n"
-  printf "                          (If not present, reverse proxy is not used)\n"
-  printf "  -v, --version <ver>     Application version; e.g., 1.0.0  (deploy only)\n"
-  printf "  -y, --auto-approve      Skip interactive approval (apply or destroy)\n"
+  printf "  -p, --plan                Run terraform plan (deploy only)\n"
+  printf "  -a, --apply               Run terraform apply (default for deploy)\n"
+  printf "                            terraform plan and terraform apply require the exact same input variables\n"
+  printf "  -b, --build               Build the image (deploy only)\n"
+  printf "  -n, --no-build            Use an image from the repo (deploy only)\n"
+  printf "                            (The image has to exist in the repo)\n"
+  printf "  -c, --purge-cert-crds     Delete cluster-wide cert-manager CRDs after destroy (destroy only)\n"
+  printf "                            (WARNING: Removes all Certificates/Issuers across the cluster;\n"
+  printf "                            use only when decommissioning a single-purpose cluster)\n"
+  printf "  -f, --pprof               If present, pprof is enabled (deploy only)\n"
+  printf "                            (If not present, pprof is disabled)\n"
+  printf "  -g, --gateway             If present, use a reverse proxy (deploy only)\n"
+  printf "                            (If not present, reverse proxy is not used)\n"
+  printf "  -r, --prod-cert           Use Let's Encrypt production server instead of staging (deploy only)\n"
+  printf "                            (Default is false; i.e., staging)\n"
+  printf "  -v, --version <ver>       Application version; e.g., 1.0.0  (deploy only)\n"
+  printf "  -y, --auto-approve        Skip interactive approval (apply or destroy)\n"
+  printf "  -m, --cert-version <ver>  cert-manager chart/CRD version (default: 1.21.3)\n"
+  printf "  -t, --crd-version <ver>   Traefik CRD chart version (default: 43.3.0)\n"
   printf "  -h, --help              Display help\n\n"
   printf "Examples:\n"
   printf "Deploy app by building the image, version 1.0.0, and empty-dir as storage.\n"
@@ -58,19 +62,20 @@ check_options() {
   if [[ "$size" -eq 0 ]];
   then
     display_help
-    exit 1
   fi
   local command="${arr[0]}"
   local deploy_mode=""
-  local storage_type=""
   local auto_approve=false
   # Initialize all global variables with safe defaults (so destroy & set -u work cleanly)
   action=""
   build_image=""
   app_version=""
+  cert_manager_version="1.21.3"
+  traefik_crd_version="43.3.0"  # Released: 2026-12-10 (Traefik Proxy v3.8.1)
   purge_cert_crds=false
   enable_pprof=false
   use_gateway=false
+  use_prod_cert=false
   case "$command" in
     -h|--help)
       display_help
@@ -133,6 +138,29 @@ check_options() {
         [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
         use_gateway=true
         ;;
+      -r|--prod-cert)
+        [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
+        use_prod_cert=true
+        ;;
+      -m|--cert-version)
+        ndx=$(( ndx + 1 ))
+        if [[ $ndx -ge $size || "${arr[ndx]}" == -* ]];
+        then
+          printf "Error: %s requires a version argument (e.g., %s 1.21.3)\n" "$flag" "$flag" >&2
+          exit 1
+        fi
+        cert_manager_version="${arr[ndx]}"
+        ;;
+      -t|--crd-version)
+        [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
+        ndx=$(( ndx + 1 ))
+        if [[ $ndx -ge $size || "${arr[ndx]}" == -* ]];
+        then
+          printf "Error: %s requires a version argument (e.g., %s 43.3.0)\n" "$flag" "$flag" >&2
+          exit 1
+        fi
+        traefik_crd_version="${arr[ndx]}"
+        ;;
       -v|--version)
         [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
         ndx=$(( ndx + 1 ))
@@ -172,9 +200,9 @@ print_time_elapsed() {
   printf '%s\n' "$end_time"
   start_time_seconds=$(date -d "$1" +"%s")
   end_time_seconds=$(date -d "$end_time" +"%s")
-  duration=$(( $end_time_seconds - $start_time_seconds ))
-  printf "Time Elapsed: %02d hours %02d minutes and %02d seconds." "$(($duration / 3600))" \
-         "$(($duration % 3600 / 60))" "$(($duration % 60))"
+  duration=$(( end_time_seconds - start_time_seconds ))
+  printf "Time Elapsed: %02d hours %02d minutes and %02d seconds." "$((duration / 3600))" \
+         "$((duration % 3600 / 60))" "$((duration % 60))"
   printf "\n*************************************************\n\n"
   return
 }
@@ -185,7 +213,7 @@ check_options "$@"
 printf "****************************\n"
 printf "Starting deployment...\n"
 start_time=$(date)
-printf "$start_time\n"
+printf "%s\n" "$start_time"
 printf '****************************\n\n'
 # Verify all variables are bound
 : "$action"
@@ -193,19 +221,28 @@ printf '****************************\n\n'
 : "$app_version"
 : "$enable_pprof"
 : "$use_gateway"
+: "$cert_manager_version"
+: "$traefik_crd_version"
+: "$use_prod_cert"
 #
 printf "*********************\n"
 printf "Debug - variables    \n"
 printf "*********************\n"
-printf "action = $action\n"
-printf "build_image = $build_image\n"
-printf "app_version = $app_version\n"
-printf "enable_pprof = $enable_pprof\n"
-printf "use_gatewate = $use_gateway\n"
+# printf "action = $action\n"
+# printf "build_image = $build_image\n"
+# printf "app_version = $app_version\n"
+# printf "enable_pprof = $enable_pprof\n"
+# printf "use_gatewate = $use_gateway\n"
+# printf "cert_manager_version = $cert_manager_version\n"
+# printf "traefik_crd_version = $traefik_crd_version\n"
+# printf "use_prod_cert = $use_prod_cert\n"
 #
 common_vars=(
   -var "pprof=$enable_pprof"
   -var "reverse_proxy=$use_gateway"
+  -var "cert_manager_version=${cert_manager_version#v}"
+  -var "traefik_crd_version=${traefik_crd_version#v}"
+  -var "prod_cert=$use_prod_cert"
 )
 # It checks whether the string is non-empty (-n), so when build_image="", the condition is false and that common_vars+=(...)
 # line is completely skipped.
@@ -234,43 +271,22 @@ then
   then
     destroy_vars=(-var-file="${script_dir}/last-deploy.tfvars")
   else
-    destroy_vars=("${common_vars[@]}" -var "k8s_crds=false")
+    destroy_vars=("${common_vars[@]}")
   fi
   # Terraform automatically loads ANY file ending in .auto.tfvars during EVERY command (plan, apply, and destroy); hence, you
   # explicitly pass -var-file="last-deploy.tfvars" to terraform destroy. Only destroy ever reads the saved file -- zero risk
   # of plan or apply accidentally picking up stale flags from a previous deployment.
   terraform -chdir="${script_dir}" "$action" "${tf_args[@]}" "${destroy_vars[@]}"
-  printf "\n*****************************\n"
-  printf "Deleting traefik's CRDs.\n"
-  printf "*****************************\n"
-  kubectl delete crd --ignore-not-found=true \
-    ingressroutes.traefik.io \
-    ingressroutetcps.traefik.io \
-    ingressrouteudps.traefik.io \
-    middlewares.traefik.io \
-    middlewaretcps.traefik.io \
-    serverstransports.traefik.io \
-    serverstransporttcps.traefik.io \
-    tlsoptions.traefik.io \
-    tlsstores.traefik.io \
-    traefikservices.traefik.io \
-    accesscontrolpolicies.hub.traefik.io \
-    aiservices.hub.traefik.io \
-    apibundles.hub.traefik.io \
-    apicatalogitems.hub.traefik.io \
-    apiplans.hub.traefik.io \
-    apiportals.hub.traefik.io \
-    apiratelimits.hub.traefik.io \
-    apis.hub.traefik.io \
-    apiversions.hub.traefik.io \
-    managedsubscriptions.hub.traefik.io
-    #   gatewayclasses.gateway.networking.k8s.io \
-    #   gateways.gateway.networking.k8s.io \
-    #   grpcroutes.gateway.networking.k8s.io \
-    #   httproutes.gateway.networking.k8s.io \
-    #   referencegrants.gateway.networking.k8s.io
-
-  if [[ "${purge_cert_crds}" == true ]];
+  # Deleting the Traefik CRDs after terraform destroy ensures no orphaned CRDs remain in the cluster and avoids finalizer hangs
+  # on custom resources.
+  if [[ -d "${script_dir}/crds/traefik" ]]; then
+    printf "\n*****************************\n"
+    printf "Deleting traefik's CRDs.\n"
+    printf "*****************************\n"
+    kubectl delete --ignore-not-found=true -f "${script_dir}/crds/traefik/"
+  fi
+  #
+  if [[ "${purge_cert_crds}" == true ]] && [[ -d "${script_dir}/crds/cert-manager" ]];
   then
     # See https://cert-manager.io/docs/installation/helm/
     # Delete them only when you are decommissioning a dedicated, single-purpose cluster environment and want a
@@ -278,13 +294,7 @@ then
     printf "\n*****************************\n"
     printf "Deleting cert-manager's CRDs.\n"
     printf "*****************************\n"
-    kubectl delete crd --ignore-not-found=true \
-      issuers.cert-manager.io \
-      clusterissuers.cert-manager.io \
-      certificates.cert-manager.io \
-      certificaterequests.cert-manager.io \
-      orders.acme.cert-manager.io \
-      challenges.acme.cert-manager.io
+    kubectl delete --ignore-not-found=true -f "${script_dir}/crds/cert-manager/"
   fi
   # The -f (--force) flag tells rm to silently ignore nonexistent files.
   rm -f "${script_dir}/last-deploy.tfvars"
@@ -331,42 +341,96 @@ then
             -input=false \
             -backend-config="path=${tfstate_dir}/terraform.tfstate"
   # Only run this step when the Traefik CRD is not already present in the cluster.
-  # See 'variable k8s_crds' in variables.tf for more information.
-  if [[ "$use_gateway" == "true" ]] && ! kubectl get crd ingressroutes.traefik.io &>/dev/null;
+  # Because kubectl apply --server-side is 100% idempotent (it safely creates missing CRDs on a fresh cluster and updates existing
+  # CRDs on an upgrade), check only if [[ "$use_gateway" == "true" ]]:
+  if [[ "$use_gateway" == "true" ]];
   then
     printf "\n*****************************************\n"
-    printf "Creating CustomResourceDefinitions (CRDs)\n"
+    printf "Applying/Updating Traefik CRDs\n"
     printf "*****************************************\n"
-    # When action=apply (with auto_approve=true)
-    # terraform -chdir="${script_dir}" apply -auto-approve "${tf_args[@]}" ... passes -auto-approve twice, which Terraform
-    # accepts without any issue.
-    terraform -chdir="${script_dir}" apply -auto-approve \
-      "${tf_args[@]}" \
-      "${common_vars[@]}" \
-      -var "k8s_crds=true"
+    # Derives traefik_ver from traefik_crd_version while normalizing the leading v regardless of whether you pass -t 43.3.0 or -t v43.3.0.
+    traefik_ver="v${traefik_crd_version#v}"
+    crd_dir="${script_dir}/crds/traefik"
+    # Store the version inside a small stamp file (${crd_dir}/.version) so ./iac.sh skips the download when the local CRDs already
+    # match traefik_ver, and automatically re-downloads and replaces them whenever you bump traefik_ver.
+    version_file="${crd_dir}/.version"
+    # Checks whether the file exists yet, or if its contents differ from traefik_ver.
+    if [[ ! -f "$version_file" ]] || [[ "$(cat "$version_file")" != "$traefik_ver" ]];
+    then
+      gh_host="github"".com"
+      gh_repo="traefik/traefik-helm-chart"
+      tarball_url="https://${gh_host}/${gh_repo}/archive/refs/tags/${traefik_ver}.tar.gz"
+      rm -rf "$crd_dir"
+      mkdir -p "$crd_dir"
+      set -o pipefail
+      curl -fsSL "$tarball_url" | \
+        tar -xz --strip-components=3 -C "$crd_dir" "traefik-helm-chart-${traefik_ver#v}/traefik/crds"
+      rm -f "${crd_dir}/kustomization.yaml"
+      printf "%s" "$traefik_ver" > "$version_file"
+    fi
+    kubectl apply --server-side --force-conflicts -f "${crd_dir}/"
+    printf "\n**********************************************\n"
+    printf "Applying/Updating cert-manager CRDs\n"
+    printf "**********************************************\n"
+    cert_manager_ver="v${cert_manager_version#v}"  # Match your cert-manager module chart_version
+    cm_crd_dir="${script_dir}/crds/cert-manager"
+    cm_version_file="${cm_crd_dir}/.version"
+    if [[ ! -f "$cm_version_file" ]] || [[ "$(cat "$cm_version_file")" != "$cert_manager_ver" ]];
+    then
+      gh_releases_host="github"".com"
+      cm_repo="cert-manager/cert-manager"
+      cm_crd_url="https://${gh_releases_host}/${cm_repo}/releases/download/${cert_manager_ver}/cert-manager.crds.yaml"
+      rm -rf "$cm_crd_dir"
+      mkdir -p "$cm_crd_dir"
+      curl -fsSL "$cm_crd_url" -o "${cm_crd_dir}/cert-manager.crds.yaml" || exit 1
+      printf "%s" "$cert_manager_ver" > "$cm_version_file"
+    fi
+    kubectl apply --server-side --force-conflicts -f "${cm_crd_dir}/"
+  fi
+  # Checks the live Issuer resource (le-acme-issuer) in Kubernetes right before terraform apply runs.
+  # Brand-new cluster (no le-acme-issuer yet): kubectl get issuer returns empty (prev_acme_server=""), so nothing is deleted and
+  # cert-manager creates everything fresh.
+  prev_acme_server=""
+  if [[ "$action" == "apply" && "$use_gateway" == true ]];
+  then
+    prev_acme_server=$(kubectl get issuer le-acme-issuer -n finances -o jsonpath='{.spec.acme.server}' 2>/dev/null || true)
   fi
   printf "\n*************************"
   printf "\nDeploying the application"
   printf "\n*************************\n"
   terraform -chdir="${script_dir}" "$action" \
     "${tf_args[@]}" \
-    "${common_vars[@]}" \
-    -var "k8s_crds=false"
+    "${common_vars[@]}"
   # To ensure no other local user can even peek inside ${tfstate_dir} while Terraform is running, lock the folder immediately
   # after mkdir, and run chmod again at the very end after terraform apply finishes writing the state files.
   chmod -v -R 700 -- "${tfstate_dir}" || exit 1
   # If action is apply, save current variables for a future destroy.
   if [ "$action" == "apply" ];
   then
+    target_acme_server="https://acme-staging-v02.api.letsencrypt.org/directory"
+    if [[ "$use_prod_cert" == true ]];
+    then
+      target_acme_server="https://acme-v02.api.letsencrypt.org/directory"
+    fi
+    #
+    if [[ "$use_gateway" == true && -n "$prev_acme_server" && "$prev_acme_server" != "$target_acme_server" ]];
+    then
+      printf "\n*********************************************************\n"
+      printf "ACME server changed (%s -> %s); resetting TLS secrets...\n" "$prev_acme_server" "$target_acme_server"
+      printf "*********************************************************\n"
+      kubectl delete secret le-secret-cert le-acme-private-key -n finances --ignore-not-found=true
+    fi
     # Add last-deploy.tfvars to your .gitignore file so Git ignores it and never commits it to your repository.
     # You need quotes around "${app_version}" because it is a string (e.g., "1.0.0" or "latest"), whereas booleans (true/false)
     # remain unquoted.
     cat <<EOF > "${script_dir}/last-deploy.tfvars"
-build_image     = ${build_image}
-app_version     = "${app_version}"
-pprof           = ${enable_pprof}
-reverse_proxy   = ${use_gateway}
-k8s_crds        = false
+build_image = ${build_image}
+app_version = "${app_version}"
+pprof = ${enable_pprof}
+reverse_proxy = ${use_gateway}
+cert_manager_version = "${cert_manager_version#v}"
+traefik_crd_version = "${traefik_crd_version#v}"
+prod_cert = ${use_prod_cert}
 EOF
   fi
   print_time_elapsed "$start_time"

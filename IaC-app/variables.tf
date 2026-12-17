@@ -83,50 +83,8 @@ variable prevent_probes_output {
   default = true
 }
 
-/***
-Phase 1:
-  reverse_proxy = true
-  k8s_crds = true
-Phase 2:
-  reverse_proxy = true
-  k8s_crds = false
-***/
 variable reverse_proxy {
-  type = bool
-  default = false
-}
-
-/***
-The limitations of the kubernetes_manifest resource
----------------------------------------------------
-If you want to create arbitrary Kubernetes resources in a cluster using Terraform, particularly CRDs (Custom Resource Definitions),
-you can use the kubernetes_manifest resource from the Kubernetes provider, but with these limitations:
-(1) This resource requires API access during the planning time. This means the cluster has to be accessible at plan time and thus
-    cannot be created in the same apply operation. That is, it is required to use two (2) separate Terraform apply steps:
-    (1) Provision the cluster; (2) Create the resource.
-(2) Any CRD (Custom Resource Definition) must already exist in the cluster during the planning phase. That is, it is required to
-    use two (2) separate Terraform apply steps: (1) Install the CRDs; (2) Install the resources that are using the CRDs.
-This are Terraform limitations, not specific to Kubernetes.
-See https://github.com/hashicorp/terraform-provider-kubernetes/issues/1782.
-
-See the code in iac.sh
-How the 'count = var.reverse_proxy && !var.k8s_crds ? 1 : 0' expression fits the two-step Bash script.
-Here is how the module count logic lines up across every scenario:
-* Step 1 (reverse_proxy = true, k8s_crds = true):
-  * var.reverse_proxy && !var.k8s_crds evaluates to false (count = 0).
-  * Terraform skips all Traefik custom resource modules, allowing the Traefik and cert-manager Helm charts to install cleanly
-    and register all CRDs in K8s without validation errors.
-* Step 2 (reverse_proxy = true, k8s_crds = false):
-  * var.reverse_proxy && !var.k8s_crds evaluates to true (count = 1).
-  * With the CRDs now registered in the cluster, Terraform plans and applies all Traefik custom resource modules cleanly.
-* Gateway Disabled (reverse_proxy = false, k8s_crds = false):
-  * var.reverse_proxy && !var.k8s_crds evaluates to false (count = 0).
-  * All Traefik CRD modules stay disabled regardless of k8s_crds.
-* Teardown (destroy via last-deploy.tfvars with reverse_proxy = true, k8s_crds = false):
-  * count evaluates to 1, so Terraform destroys all Traefik custom resource modules cleanly before uninstalling the Helm charts
-    and running the kubectl delete crd cleanup.
-***/
-variable k8s_crds {  # CustomResourceDefinitions
+  description = "true to use a reverse proxy (e.g., Traefik); otherwise, false."
   type = bool
   default = false
 }
@@ -214,10 +172,36 @@ variable traefik_gateway_password {
   type = string
 }
 
+variable cert_manager_version {
+  description = "cert-manager Helm chart and CRD version (without leading 'v')."
+  type = string
+}
+
+variable traefik_crd_version {
+  description = "Traefik Helm chart and CRD version (without leading 'v')."
+  type = string
+}
+
+variable prod_cert {
+  description = "When true, use Let's Encrypt production ACME server; when false, use staging."
+  type = bool
+  default = false
+}
+
+/***
+OCI Always Free Tier Allowance: OCI's Always Free tier includes 1 Reserved Public IP at no cost (additional Reserved Public IPs
+incur a small hourly fee), so using a single Reserved IP for Traefik stays completely free.
+***/
+variable traefik_reserved_ip {
+  description = "OCI Reserved Public IP address for Traefik LoadBalancer."
+  type = string
+  default = ""
+}
+
 /***
 Digital Ocean
 From the left menu:
-  (1) Select API
+  (1) Select Account -> API
   (2) From the Tokens tab, select the Generate New Token button.
       Scopes: read/write.
   (3) The token has an expiration date; ensure the token is valid.
