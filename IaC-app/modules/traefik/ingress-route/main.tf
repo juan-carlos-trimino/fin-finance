@@ -1,7 +1,7 @@
 /***
 -------------------------------------------------------
 A Terraform reusable module for deploying microservices
----------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------
 An Ingress (entryway) exposes HTTP and HTTPS routes from outside the cluster to services within the
 cluster. Traffic routing is controlled by rules defined on the Ingress resource. An Ingress
 operates at the application layer of the network stack (for example HTTP) and can provide features
@@ -21,15 +21,6 @@ variable namespace {
 variable svc_finances {
   type = string
 }
-# variable svc_gateway {
-#   type = string
-# }
-# variable svc_rabbitmq {
-#   type = string
-# }
-# variable svc_kibana {
-#   type = string
-# }
 variable middleware_rate_limit {
   type = string
 }
@@ -60,13 +51,18 @@ variable tls_options {
 variable secret_name {
   type = string
 }
-variable issuer_name {
-  type = string
-}
 variable host_name {
   type = list
 }
 variable service_name {
+  type = string
+}
+variable gateway_basic_auth {
+  description = "When true, require BasicAuth in front of the main application route."
+  type = bool
+  default = false
+}
+variable middleware_login_rate_limit {
   type = string
 }
 
@@ -106,85 +102,85 @@ resource "kubernetes_manifest" "ingress-route" {
           services = [
             {
               kind = "TraefikService"
-              # If you enable the API, a new special service named api@internal is created and can
-              # then be referenced in a router.
+              # If you enable the API, a new special service named api@internal is created and can then be referenced in a router.
+              # In Traefik, api@internal serves /dashboard and /api, whereas /ping is served by a separate internal service named
+              # ping@internal.
               name = "api@internal"
               port = 9000  # K8s service.
               # (default 1) A weight used by the weighted round-robin strategy (WRR).
               weight = 1
-              # (default true) PassHostHeader controls whether to leave the request's Host Header
-              # as it was before it reached the proxy, or whether to let the proxy set it to the
-              # destination (backend) host.
+              # (default true) PassHostHeader controls whether to leave the request's Host Header as it was before it reached the
+              # proxy, or whether to let the proxy set it to the destination (backend) host.
               passHostHeader = true
               responseForwarding = {
-                # (default 100ms) Interval between flushes of the buffered response body to the
-                # client.
+                # (default 100ms) Interval between flushes of the buffered response body to the client.
                 flushInterval = "100ms"
               }
               strategy = "RoundRobin"
             }
           ]
-        },
-        {
+        }, {
           kind = "Rule"
-          match = "(Host(`${var.host_name[0]}`) || Host(`${var.host_name[1]}`)) && PathPrefix(`/ping`)"
-          priority = 40
-          middlewares = [
-            {
-              name = var.middleware_dashboard_basic_auth
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_security_headers
-              namespace = var.namespace
-            }
-          ]
+          match = "(Host(`${var.host_name[0]}`) || Host(`${var.host_name[1]}`)) && Path(`/login`)"
+          priority = 30
+          middlewares = concat(
+            var.gateway_basic_auth ? [
+              {
+                name = var.middleware_gateway_basic_auth
+                namespace = var.namespace
+              }
+            ] : [],
+            [
+              {
+                name = var.middleware_login_rate_limit
+                namespace = var.namespace
+              }, {
+                name = var.middleware_security_headers
+                namespace = var.namespace
+              }
+            ]
+          )
           services = [
             {
-              kind = "TraefikService"
-              # If you enable the API, a new special service named api@internal is created and can
-              # then be referenced in a router.
-              name = "ping@internal"
-              port = 9000  # K8s service.
-              # (default 1) A weight used by the weighted round-robin strategy (WRR).
+              kind = "Service"
+              name = var.svc_finances
+              namespace = var.namespace
+              port = 80
               weight = 1
-              # (default true) PassHostHeader controls whether to leave the request's Host Header
-              # as it was before it reached the proxy, or whether to let the proxy set it to the
-              # destination (backend) host.
               passHostHeader = true
               responseForwarding = {
-                # (default 100ms) Interval between flushes of the buffered response body to the
-                # client.
                 flushInterval = "100ms"
               }
               strategy = "RoundRobin"
             }
           ]
-        },
-        {
+          }, {
           kind = "Rule"
-          # match = "Host(`169.46.98.220.nip.io`) && PathPrefix(`/`)"
-          # match = "Host(`memories.mooo.com`) && (PathPrefix(`/`) || Path(`/upload`) || Path(`/api/upload`))"
           match = "(Host(`${var.host_name[0]}`) || Host(`${var.host_name[1]}`)) && PathPrefix(`/`)"
           # See https://doc.traefik.io/traefik/v2.0/routing/routers/#priority
           priority = 20
-          # The rule is evaluated 'before' any middleware has the opportunity to work, and 'before'
-          # the request is forwarded to the service.
-          # Middlewares are applied in the same order as their declaration in router.
-          middlewares = [
-            {
-              name = var.middleware_gateway_basic_auth
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_rate_limit
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_security_headers
-              namespace = var.namespace
-            }
-          ]
+          # The rule is evaluated 'before' any middleware has the opportunity to work, and 'before' the request is forwarded to
+          # the service. Middlewares are applied in the same order as their declaration in router.
+          middlewares = concat(
+            var.gateway_basic_auth ? [
+              {
+                name = var.middleware_gateway_basic_auth
+                namespace = var.namespace
+              }
+            ] : [],
+            [
+              {
+                name = var.middleware_rate_limit
+                namespace = var.namespace
+              }, {
+                name = var.middleware_compress
+                namespace = var.namespace
+              }, {
+                name = var.middleware_security_headers
+                namespace = var.namespace
+              }
+            ]
+          )
           services = [
             {
               kind = "Service"
@@ -200,228 +196,8 @@ resource "kubernetes_manifest" "ingress-route" {
             }
           ]
         },
-
-/***
-        {
-          kind = "Rule"
-          match = "Host(`${var.host_name}`, `www.${var.host_name}`) && (Path(`/upload`) || Path(`/api/upload`))"
-          priority = 50
-          middlewares = [
-            {
-              name = var.middleware_rate_limit
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_security_headers
-              namespace = var.namespace
-            }
-          ]
-          services = [
-            {
-              kind = "Service"
-              name = var.svc_gateway
-              namespace = var.namespace
-              port = 80  # K8s service.
-              weight = 1
-              passHostHeader = true
-              responseForwarding = {
-                flushInterval = "100ms"
-              }
-              strategy = "RoundRobin"
-            }
-          ]
-        },
-        {
-          kind = "Rule"
-          match = "Host(`${var.host_name}`, `www.${var.host_name}`) && (Path(`/video`) || Path(`/api/video`))"
-          priority = 50
-          middlewares = [
-            {
-              name = var.middleware_rate_limit
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_compress
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_security_headers
-              namespace = var.namespace
-            }
-          ]
-          services = [
-            {
-              kind = "Service"
-              name = var.svc_gateway
-              namespace = var.namespace
-              port = 80  # K8s service.
-              weight = 1
-              passHostHeader = true
-              responseForwarding = {
-                flushInterval = "100ms"
-              }
-              strategy = "RoundRobin"
-            }
-          ]
-        },
-        {
-          kind = "Rule"
-          match = "Host(`${var.host_name}`, `www.${var.host_name}`) && Path(`/history`)"
-          priority = 50
-          middlewares = [
-            {
-              name = var.middleware_rate_limit
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_security_headers
-              namespace = var.namespace
-            }
-          ]
-          services = [
-            {
-              kind = "Service"
-              name = var.svc_gateway
-              namespace = var.namespace
-              port = 80  # K8s service.
-              weight = 1
-              passHostHeader = true
-              responseForwarding = {
-                flushInterval = "100ms"
-              }
-              strategy = "RoundRobin"
-            }
-          ]
-        },
-        {
-          kind = "Rule"
-          # match = "Host(`169.46.98.220.nip.io`) && PathPrefix(`/`)"
-          # match = "Host(`memories.mooo.com`) && (PathPrefix(`/`) || Path(`/upload`) || Path(`/api/upload`))"
-          match = "Host(`${var.host_name}`, `www.${var.host_name}`) && PathPrefix(`/`)"
-          # See https://doc.traefik.io/traefik/v2.0/routing/routers/#priority
-          priority = 20
-          # The rule is evaluated 'before' any middleware has the opportunity to work, and 'before'
-          # the request is forwarded to the service.
-          # Middlewares are applied in the same order as their declaration in router.
-          middlewares = [
-            {
-              name = var.middleware_gateway_basic_auth
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_rate_limit
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_security_headers
-              namespace = var.namespace
-            }
-          ]
-          services = [
-            {
-              kind = "Service"
-              name = var.svc_gateway
-              namespace = var.namespace
-              port = 80  # K8s service.
-              weight = 1
-              passHostHeader = true
-              responseForwarding = {
-                flushInterval = "100ms"
-              }
-              strategy = "RoundRobin"
-            }
-          ]
-        },
-        {
-          kind = "Rule"
-          match = "Host(`${var.host_name}`, `www.${var.host_name}`) && PathPrefix(`/kibana`)"
-          priority = 40
-          middlewares = [
-            {
-              name = var.middleware_kibana_basic_auth
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_security_headers
-              namespace = var.namespace
-            }
-          ]
-          services = [
-            {
-              kind = "Service"
-              name = var.svc_kibana
-              namespace = var.namespace
-              port = 5601  # K8s service.
-              # (default 1) A weight used by the weighted round-robin strategy (WRR).
-              weight = 1
-              # (default true) PassHostHeader controls whether to leave the request's Host Header
-              # as it was before it reached the proxy, or whether to let the proxy set it to the
-              # destination (backend) host.
-              passHostHeader = true
-              responseForwarding = {
-                # (default 100ms) Interval between flushes of the buffered response body to the
-                # client.
-                flushInterval = "100ms"
-              }
-              strategy = "RoundRobin"
-            }
-          ]
-        },
-***/
-        /*** Testing...
-        {
-          kind = "Rule"
-          # match = "Host(`169.46.98.220.nip.io`) && PathPrefix(`/`)"
-          # match = "Host(`memories.mooo.com`) && (PathPrefix(`/`) || Path(`/upload`) || Path(`/api/upload`))"
-          match = "Host(`${var.host_name}`, `www.${var.host_name}`) && PathPrefix(`/fin`)"
-          # See https://doc.traefik.io/traefik/v2.0/routing/routers/#priority
-          priority = 20
-          # The rule is evaluated 'before' any middleware has the opportunity to work, and 'before'
-          # the request is forwarded to the service.
-          # Middlewares are applied in the same order as their declaration in router.
-          middlewares = [
-            {
-              # ???????????????????????
-              name = var.middleware_gateway_basic_auth
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_rate_limit
-              namespace = var.namespace
-            },
-            {
-              name = var.middleware_security_headers
-              namespace = var.namespace
-            }
-          ]
-          services = [
-            {
-              kind = "Service"
-              name = var.svc_finance
-              namespace = var.namespace
-              port = 80  # K8s service.
-              weight = 1
-              passHostHeader = true
-              responseForwarding = {
-                flushInterval = "100ms"
-              }
-              strategy = "RoundRobin"
-            }
-          ]
-        },
-        ***/ # Testing...
-
       ]
       tls = {
-        certResolver = "le"
-        domains = [
-          {
-            main = var.host_name[0]
-            sans = [  # URI Subject Alternative Names
-              "${var.host_name[1]}"
-            ]
-          }
-        ]
         secretName = var.secret_name
         store = {
           name = var.tls_store

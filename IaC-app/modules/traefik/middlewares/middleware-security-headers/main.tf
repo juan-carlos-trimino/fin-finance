@@ -32,24 +32,22 @@ resource "kubernetes_manifest" "middleware" {
       headers = {
         # Set frameDeny to true to add the X-Frame-Options header with the value of DENY.
         frameDeny = true
-        # The sslRedirect only allow HTTPS requests when set to true.
-        # Deprecated in favor of EntryPoint redirection
-        # (https://doc.traefik.io/traefik/routing/entrypoints/#redirection) or the RedirectScheme
-        # middleware (https://doc.traefik.io/traefik/middlewares/http/redirectscheme/).
-        # sslRedirect = true
+        # Completely harmless to keep for legacy browsers, though modern browsers ignore X-XSS-Protection in favor of CSP.
         browserXssFilter = true
-        # Set contentTypeNosniff to true to add the X-Content-Type-Options header with the value
-        # nosniff.
+        # Set contentTypeNosniff to true to add the X-Content-Type-Options header with the value nosniff.
         contentTypeNosniff = true
-        # If the stsIncludeSubdomains is set to true, the includeSubDomains directive is appended
-        # to the Strict-Transport-Security header.
-        stsIncludeSubdomains = true
-        # Set stsPreload to true to have the preload flag appended to the Strict-Transport-Security
+        # If the stsIncludeSubdomains is set to true, the includeSubDomains directive is appended to the Strict-Transport-Security
         # header.
+        stsIncludeSubdomains = true
+        # Set stsPreload to true to have the preload flag appended to the Strict-Transport-Security header.
         stsPreload = true
-        # The stsSeconds is the max-age of the Strict-Transport-Security header. If set to 0, the
-        # header is not set.
+        # The stsSeconds is the max-age of the Strict-Transport-Security header. If set to 0, the header is not set.
         stsSeconds = 31536000  # 365 days
+        # Prevents full URL paths (such as internal IDs or query strings in your finances app) from leaking in the Referer header
+        # when clicking external links, while still preserving same-origin referrers for your CSRF/origin checks.
+        referrerPolicy = "strict-origin-when-cross-origin"
+        # Restricts unused browser APIs (like camera, microphone, and geolocation) on your domain.
+        permissionsPolicy = "camera=(), microphone=(), geolocation=()"
       }
     }
   }

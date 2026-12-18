@@ -207,6 +207,9 @@ service:
     app: "finances"
   spec:
     type: LoadBalancer
+    # Setting externalTrafficPolicy: Local prevents kube-proxy from masking source IPs and also avoids an extra network hop
+    # between worker nodes.
+    externalTrafficPolicy: Local
     loadBalancerSourceRanges: []
     externalIPs: []
 # The service account the pods will use to interact with the Kubernetes API.

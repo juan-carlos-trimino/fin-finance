@@ -26,8 +26,7 @@ variable period {
   type = string
   default = "1s"  # 1 second.
 }
-# The maximum number of requests allowed to go through in the same arbitrarily small period of
-# time.
+# The maximum number of requests allowed to go through in the same arbitrarily small period of time.
 variable burst {
   type = number
   default = 1

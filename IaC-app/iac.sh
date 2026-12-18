@@ -41,6 +41,7 @@ display_help() {
   printf "                            (If not present, reverse proxy is not used)\n"
   printf "  -r, --prod-cert           Use Let's Encrypt production server instead of staging (deploy only)\n"
   printf "                            (Default is false; i.e., staging)\n"
+  printf "      --gateway-auth        Require BasicAuth in front of the main app route (deploy only)\n"
   printf "  -v, --version <ver>       Application version; e.g., 1.0.0  (deploy only)\n"
   printf "  -y, --auto-approve        Skip interactive approval (apply or destroy)\n"
   printf "  -m, --cert-version <ver>  cert-manager chart/CRD version (default: 1.21.3)\n"
@@ -75,6 +76,7 @@ check_options() {
   purge_cert_crds=false
   enable_pprof=false
   use_gateway=false
+  use_gateway_auth=false
   use_prod_cert=false
   case "$command" in
     -h|--help)
@@ -141,6 +143,11 @@ check_options() {
       -r|--prod-cert)
         [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
         use_prod_cert=true
+        ;;
+
+      --gateway-auth)
+        [[ "$command" == "deploy" ]] || { printf "Error: %s is only valid with 'deploy'\n" "$flag" >&2; exit 1; }
+        use_gateway_auth=true
         ;;
       -m|--cert-version)
         ndx=$(( ndx + 1 ))
@@ -224,6 +231,7 @@ printf '****************************\n\n'
 : "$cert_manager_version"
 : "$traefik_crd_version"
 : "$use_prod_cert"
+: "$use_gateway_auth"
 #
 printf "*********************\n"
 printf "Debug - variables    \n"
@@ -236,10 +244,12 @@ printf "*********************\n"
 # printf "cert_manager_version = $cert_manager_version\n"
 # printf "traefik_crd_version = $traefik_crd_version\n"
 # printf "use_prod_cert = $use_prod_cert\n"
+# printf "use_gateway_auth = $use_gateway_auth\n"
 #
 common_vars=(
   -var "pprof=$enable_pprof"
   -var "reverse_proxy=$use_gateway"
+  -var "gateway_basic_auth=$use_gateway_auth"
   -var "cert_manager_version=${cert_manager_version#v}"
   -var "traefik_crd_version=${traefik_crd_version#v}"
   -var "prod_cert=$use_prod_cert"
@@ -428,6 +438,7 @@ build_image = ${build_image}
 app_version = "${app_version}"
 pprof = ${enable_pprof}
 reverse_proxy = ${use_gateway}
+gateway_basic_auth = ${use_gateway_auth}
 cert_manager_version = "${cert_manager_version#v}"
 traefik_crd_version = "${traefik_crd_version#v}"
 prod_cert = ${use_prod_cert}

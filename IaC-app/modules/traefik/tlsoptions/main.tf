@@ -33,27 +33,23 @@ resource "kubernetes_manifest" "tlsoptions" {
       maxVersion = "VersionTLS13"
       # Cipher suites defined for TLS 1.2 and below cannot be used in TLS 1.3, and vice versa.
       cipherSuites = [
-        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
-        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
-        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
-        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305",
         "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
-        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305",
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
         "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305",
-        "TLS_AES_256_GCM_SHA384",
-        "TLS_AES_128_GCM_SHA256",
-        "TLS_CHACHA20_POLY1305_SHA256",
-        "TLS_FALLBACK_SCSV"
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
       ]
       # List of the elliptic curves references that will be used in an ECDHE handshake, in
       # preference order.
       curvePreferences = [
-        "CurveP521",
-        "CurveP384"
+        "X25519",
+        "CurveP256",
+        "CurveP384",
+        "CurveP521"
       ]
-      # With strict SNI checking enabled (true), Traefik won't allow connections from clients that
-      # do not specify a server_name extension or don't match any certificate configured on the
-      # tlsOption.
+      # Good security practice -- rejects direct-IP TLS handshakes (https://129.80.60.135) that don't send trimino.xyz or
+      # www.trimino.xyz in SNI, preventing Traefik from ever falling back to its self-signed default cert.
       sniStrict = true
     }
   }

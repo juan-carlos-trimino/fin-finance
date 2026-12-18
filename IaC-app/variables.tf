@@ -142,30 +142,62 @@ variable cr_password {
 ###########
 # Traefik #
 ###########
+/***
+Traefik's primary job is to protect and manage the network edge -- not to replace your application's user login screen.
+
+In a modern web architecture, security is divided into two distinct layers so users aren't forced to log in twice:
+1. Edge / Infrastructure Protection (Traefik's Role)
+   Traefik sits at the front door of your cluster and protects your backend pods (fin-finances) from raw network abuse before
+   traffic ever reaches your Go code:
+   * TLS Termination & HTTPS Enforcement: Encrypts all traffic in transit (le-secret-cert) and redirects HTTP to HTTPS.
+   * Rate Limiting & DDoS Mitigation: Drops abusive traffic spikes (fin-mw-rate-limit) before they overwhelm your Go pods or
+     PostgreSQL/Redis.
+   * Security Headers & Request Filtering: Injects HSTS, CSP, X-Frame-Options, and X-Content-Type-Options
+     (fin-mw-security-headers), blocks oversized payloads, and restricts access to internal admin endpoints
+     (/dashboard and /ping).
+   * Routing & Load Balancing: Distributes requests across your three fin-finances replicas without exposing internal cluster IPs.
+2. Application Authentication & Authorization (Your Go App's Role)
+   Once clean HTTPS traffic reaches fin-finances, your application handles user identity:
+   * User Login & Session Management: Validates individual usernames/passwords at /login, issues session cookies backed by Redis,
+     enforces CSRF tokens, and controls what data each logged-in user is allowed to see.
+
+When a Gateway Does Handle Login
+Gateways only handle user authentication when you deliberately offload login from the backend -- for example, using ForwardAuth
+(with an identity provider like OAuth2 Proxy, Keycloak, or Authentik for Single Sign-On across multiple microservices) or BasicAuth
+for internal tools that have no login system of their own (like Traefik's /dashboard). Because your Go app already has a full
+/login + Redis session + CSRF security layer, Traefik protects the perimeter while your app handles user login.
+***/
 # Helm chart deployment can sometimes take longer than the default 5 minutes.
 variable "helm_traefik_timeout_seconds" {
   type = number
   default = 600  # 10 minutes
 }
 
+# To change the username, see traefik_gateway_username.
 variable traefik_dashboard_username {
   default = "<required>"
   sensitive = true
   type = string
 }
 
+# To change the password, see traefik_gateway_username.
 variable traefik_dashboard_password {
   default = "<required>"
   sensitive = true
   type = string
 }
 
+/***
+To change the username, generate the new credential string. After the change, run "./iac.sh deploy ..." so Terraform updates the
+K8s Secret -- Traefik picks up the updated Secret dynamically without restarting the pod or regenerating certificates.
+***/
 variable traefik_gateway_username {
   default = "<required>"
   sensitive = true
   type = string
 }
 
+# To change the password, see traefik_gateway_username.
 variable traefik_gateway_password {
   default = "<required>"
   sensitive = true
@@ -196,6 +228,20 @@ variable traefik_reserved_ip {
   description = "OCI Reserved Public IP address for Traefik LoadBalancer."
   type = string
   default = ""
+}
+
+/***
+Behavior once deployed:
+  * https://trimino.xyz goes directly to your Go app's /login page (rate-limited + security headers, no BasicAuth double prompt).
+  * https://trimino.xyz stays protected behind fin-mw-dashboard-basic-auth.
+  * Setting gateway_basic_auth = true re-creates fin-mw-gateway-basic-auth and locks down / whenever needed.
+Traefik does not need to be recreated or restarted when you toggle --gateway-auth: Zero pod or LoadBalancer disruption, Dynamic
+hot-reload via Kubernetes CRDs, Instant effect.
+***/
+variable gateway_basic_auth {
+  description = "When true, require BasicAuth in front of the main application route."
+  type = bool
+  default = false
 }
 
 /***

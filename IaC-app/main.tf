@@ -6,6 +6,7 @@ locals {
   ###########
   traefik_secret_cert_name = "le-secret-cert"
   issuer_name = "le-acme-issuer"
+  # Traefik ignores any TLSStore not named default.
   tls_store = "default"
   tls_options = "tlsoptions"
   ##################
@@ -22,7 +23,6 @@ locals {
   middleware_gateway_basic_auth = "fin-mw-gateway-basic-auth"
   middleware_dashboard_basic_auth = "fin-mw-dashboard-basic-auth"
   middleware_security_headers = "fin-mw-security-headers"
-  middleware_redirect_https = "fin-mw-redirect-https"
   ############
   # Services #
   ############
@@ -59,7 +59,7 @@ module "traefik" {
 }
 
 module "middleware-gateway-basic-auth" {
-  count = var.reverse_proxy ? 1 : 0
+  count = var.reverse_proxy && var.gateway_basic_auth ? 1 : 0
   source = "./modules/traefik/middlewares/middleware-gateway-basic-auth"
   app_name = var.app_name
   namespace = local.namespace
@@ -92,10 +92,27 @@ module "middleware-rate-limit" {
   source = "./modules/traefik/middlewares/middleware-rate-limit"
   app_name = var.app_name
   namespace = local.namespace
-  average = 6
+  # average = 60 with period = "1m" equals 1 request per second sustained (60/minute), which easily handles normal human navigation.
+  average = 60
   period = "1m"
-  burst = 12
+  # burst = 30 lets a browser fetch all HTML, CSS, JS, and API/table assets for a page load instantaneously without hitting 429 errors.
+  burst = 30
   service_name = local.middleware_rate_limit
+}
+
+/***
+Adding a stricter rate limit specifically on Path("/login") protects your login endpoint against brute-force or
+credential-stuffing attacks while keeping normal browsing fast across the rest of your app.
+***/
+module "middleware-login-rate-limit" {
+  count = var.reverse_proxy ? 1 : 0
+  source = "./modules/traefik/middlewares/middleware-rate-limit"
+  app_name = var.app_name
+  namespace = local.namespace
+  average = 10
+  period = "1m"
+  burst = 5
+  service_name = "fin-mw-login-rate-limit"
 }
 
 module "middleware-security-headers" {
@@ -106,19 +123,11 @@ module "middleware-security-headers" {
   service_name = local.middleware_security_headers
 }
 
-module "middleware-redirect-https" {
-  count = var.reverse_proxy ? 1 : 0
-  source = "./modules/traefik/middlewares/middleware-redirect-https"
-  app_name = var.app_name
-  namespace = local.namespace
-  service_name = local.middleware_redirect_https
-}
-
 module "tlsstore" {
   count = var.reverse_proxy ? 1 : 0
   source = "./modules/traefik/tlsstore"
   app_name = var.app_name
-  namespace = "default"
+  namespace = local.namespace
   secret_name = local.traefik_secret_cert_name
   service_name = local.tls_store
 }
@@ -145,9 +154,8 @@ module "ingress-route" {
   middleware_security_headers = local.middleware_security_headers
   svc_finances = local.finances_deployment
   secret_name = local.traefik_secret_cert_name
-  issuer_name = local.issuer_name
-  # host_name = "169.46.98.220.nip.io"
-  # host_name = "memories.mooo.com"
+  middleware_login_rate_limit = "fin-mw-login-rate-limit"
+  gateway_basic_auth = var.gateway_basic_auth
   host_name = ["trimino.xyz", "www.trimino.xyz"]
   service_name = local.ingress_route
 }
