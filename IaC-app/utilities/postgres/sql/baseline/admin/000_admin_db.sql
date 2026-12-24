@@ -219,6 +219,119 @@ CREATE COLLATION IF NOT EXISTS fin.euro_case_insensitive(
 /********************************************************************************************************************************
                                                       *** TABLES ***
 ********************************************************************************************************************************/
+/***
+Postgres requires the referenced parent table to exist before any child table defines a FOREIGN KEY pointing to it.
+
+Make fin.credentials the parent identity table and let fin.customers and fin.tenants be optional 1:0..1 child tables referencing
+fin.credentials(id). That way, a system admin account only needs a row in fin.credentials, with zero fake 'n/a' names or dummy
+birth_date values polluting fin.customers.
+***/
+CREATE TABLE IF NOT EXISTS fin.credentials(
+  /***
+  Do Not Duplicate the Primary Key: If id is already your PRIMARY KEY, Postgres automatically maintains a unique B-tree index
+  on (id).
+  Upgrade Instead of Duplicating: Instead of keeping both a plain PRIMARY KEY (id) index and a separate covering index on
+  (id) INCLUDE (col1, col2), you can define the INCLUDE columns directly on the primary key constraint so Postgres only
+  maintains one index for both lookups and deletes, updates, inserts.
+  ***/
+  id               INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_name        TEXT NOT NULL
+                     CONSTRAINT uq_credentials_user_name UNIQUE
+                     CONSTRAINT check_user_name
+                       CHECK(TRIM(user_name) <> ''),
+  password_hash    TEXT NOT NULL
+                     CONSTRAINT check_password_hash
+                       CHECK(TRIM(password_hash) <> ''),
+  email            TEXT NOT NULL
+                     CONSTRAINT uq_credentials_email UNIQUE
+                     CONSTRAINT check_email
+                       CHECK(TRIM(email) <> ''),
+  is_admin         BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Store only failed attempts to save space and speed up queries. This is effective for simple
+  -- throttling.
+  failed_attempts  INT NOT NULL DEFAULT 0,
+  -- When tracking the last attempt time for a task, the initial value should generally be set to
+  -- NULL to represent that an attempt has not yet occurred.
+  created_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_attempt     TIMESTAMP WITH TIME ZONE DEFAULT NULL
+);
+
+-- Seed default admin.
+INSERT INTO fin.credentials(
+  user_name,
+  password_hash,
+  is_admin,
+  email)
+VALUES(
+  'admin',
+  crypt('admin', gen_salt('bf', 10)),
+  TRUE,
+  'admin@admin.com')
+ON CONFLICT (user_name) DO NOTHING;
+
+CREATE INDEX IF NOT EXISTS idx_credentials_users_slider_pagination
+  ON fin.credentials
+  USING btree(user_name COLLATE fin.euro_case_insensitive ASC,
+              user_name ASC,
+              id ASC);
+ANALYZE fin.credentials;
+
+-- fin.customers has a one-to-zero or one-to-one (1:0..1) relationship with fin.credentials; technically a credentials row can exist
+-- before its customers row is inserted.
+CREATE TABLE IF NOT EXISTS fin.customers(
+  /***
+  A column can be both a primary key (PK) and a foreign key (FK) in a database table. This design is used to represent a
+  one-to-one or one-to-zero relationship between two tables, ensuring that for every row in the child table there is exactly one
+  corresponding row in the parent table.
+  ***/
+  id            INT  -- PK and FK.
+                  CONSTRAINT fk_customers_to_credentials
+                    REFERENCES fin.credentials(id)
+                    ON DELETE CASCADE,
+  first_name    TEXT NOT NULL
+                  -- Block empty strings ('') and strings with only blanks (' ').
+                  CONSTRAINT check_first_name
+                    CHECK(TRIM(first_name) <> ''),
+  middle_name   TEXT,
+  last_name     TEXT NOT NULL
+                  CONSTRAINT check_last_name
+                    CHECK(TRIM(last_name) <> ''),
+  birth_date    DATE NOT NULL  --YYYY-MM-DD
+                  CONSTRAINT check_birth_date
+                    CHECK(birth_date > '1899-12-31'),
+  gender        TEXT NOT NULL,
+  address1      TEXT NOT NULL
+                  CONSTRAINT check_address1
+                    CHECK(TRIM(address1) <> ''),
+  address2      TEXT,
+  city          TEXT NOT NULL
+                  CONSTRAINT check_city
+                    CHECK(TRIM(city) <> ''),
+  county        TEXT,
+  state         TEXT NOT NULL
+                  CONSTRAINT check_state
+                    CHECK(TRIM(state) <> ''),
+  country       TEXT NOT NULL
+                  CONSTRAINT check_country
+                    CHECK(TRIM(country) <> ''),
+  zip_code      TEXT,
+  phone         TEXT NOT NULL
+                  CONSTRAINT check_phone
+                    CHECK(TRIM(phone) <> ''),
+  /***
+  https://www.postgresql.org/docs/current/datatype-datetime.html
+  This stores date and time along with time zone information. PostgreSQL automatically converts the
+  timestamp to UTC for storage and adjusts it back based on the current time zone settings when
+  queried. 8 bytes in length.
+  ***/
+  created_at    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  -- Postgres creates automatically one unique covering B-tree index named idx_customer_covering.
+  CONSTRAINT idx_customer_covering
+    PRIMARY KEY (id)
+    INCLUDE(first_name, middle_name, last_name)
+);
+
 -- fin.tenants has a one-to-zero or one-to-one (1:0..1) relationship with fin.customers; technically a customer row can exist
 -- before its tenants row is inserted.
 CREATE TABLE IF NOT EXISTS fin.tenants(
@@ -227,8 +340,8 @@ CREATE TABLE IF NOT EXISTS fin.tenants(
   table (the parent table) establishing a link between the two.
   ***/
   id                 INT PRIMARY KEY  -- PK and FK.
-                       CONSTRAINT fk_tenants_to_customers
-                         REFERENCES fin.customers(id)
+                       CONSTRAINT fk_tenants_to_credentials
+                         REFERENCES fin.credentials(id)
                          ON DELETE CASCADE,
   /***
   A column defined with a DEFAULT value and a CHECK constraint still needs an explicit NOT NULL constraint if you want to prevent
@@ -243,9 +356,6 @@ CREATE TABLE IF NOT EXISTS fin.tenants(
   in a column.
   ***/
   slug               TEXT NOT NULL
-                       CONSTRAINT idx_tenants_slug_covering
-                         UNIQUE
-                         INCLUDE (id, db_name, status)
                        -- Length between 3 and 63 characters.
                        CONSTRAINT check_tenants_slug_length
                          -- Cap slugs at 63 characters because DNS limits every individual subdomain label to 63 octets
@@ -276,7 +386,12 @@ CREATE TABLE IF NOT EXISTS fin.tenants(
   Postgres applies DEFAULT CURRENT_TIMESTAMP exclusively during INSERT statements and never re-evaluates it on UPDATE.
   ***/
   created_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  -- Postgres only allows the INCLUDE clause on table-level UNIQUE (or PRIMARY KEY) constraints or standalone CREATE UNIQUE INDEX
+  -- statements -- not inline on a column definition.
+  CONSTRAINT idx_tenants_slug_covering
+    UNIQUE (slug)
+    INCLUDE (id, db_name, status)
 );
 
 /***
@@ -288,7 +403,8 @@ and intercepting bookmarks, webhooks, or emails meant for the original tenant.
 ***/
 CREATE TABLE IF NOT EXISTS fin.reserved_slugs(
   slug        TEXT PRIMARY KEY
-                CONSTRAINT check_reserved_slug_lowercase CHECK(slug = lower(slug)),
+                CONSTRAINT check_reserved_slug_lowercase
+                  CHECK(slug = lower(slug)),
   reason      TEXT NOT NULL
                 CONSTRAINT check_reserved_slug_reason
                   CHECK(
@@ -309,7 +425,7 @@ INSERT INTO fin.reserved_slugs(
   reason)
 VALUES
   -- Infrastructure & DNS
-  (`abuse`, 'infrastructure'),
+  ('abuse', 'infrastructure'),
   ('api', 'infrastructure'),
   ('app', 'infrastructure'),
   ('assets', 'infrastructure'),
@@ -322,7 +438,7 @@ VALUES
   ('mail', 'infrastructure'),
   ('media', 'infrastructure'),
   ('metrics', 'infrastructure'),
-  ('noreply', 'infrastructure').
+  ('noreply', 'infrastructure'),
   ('pop', 'infrastructure'),
   ('postmaster', 'infrastructure'),
   ('smtp', 'infrastructure'),
@@ -417,100 +533,6 @@ CREATE TABLE IF NOT EXISTS fin.tenant_slug_redirects(
 CREATE INDEX IF NOT EXISTS idx_tenant_slug_redirects_tenant_id
   ON fin.tenant_slug_redirects(tenant_id);
 
-CREATE TABLE IF NOT EXISTS fin.customers(
-  /***
-  Do Not Duplicate the Primary Key: If id is already your PRIMARY KEY, Postgres automatically maintains a unique B-tree index
-  on (id).
-  Upgrade Instead of Duplicating: Instead of keeping both a plain PRIMARY KEY (id) index and a separate covering index on
-  (id) INCLUDE (col1, col2), you can define the INCLUDE columns directly on the primary key constraint so Postgres only
-  maintains one index for both lookups and deletes, updates, inserts.
-  ***/
-  id            INT GENERATED ALWAYS AS IDENTITY
-                  -- Postgres creates automatically one unique covering B-tree index named fin.idx_customer_covering.
-                  CONSTRAINT idx_customer_covering
-                    PRIMARY KEY
-                    INCLUDE(first_name, middle_name, last_name),
-  first_name    TEXT NOT NULL
-                  -- Block empty strings ('') and strings with only blanks (' ').
-                  CONSTRAINT check_first_name
-                    CHECK(TRIM(first_name) <> ''),
-  middle_name   TEXT,
-  last_name     TEXT NOT NULL
-                  CONSTRAINT check_last_name
-                    CHECK(TRIM(last_name) <> ''),
-  birth_date    DATE NOT NULL  --YYYY-MM-DD
-                  CONSTRAINT check_birth_date
-                    CHECK(birth_date > '1899-12-31'),
-  gender        TEXT NOT NULL,
-  address1      TEXT NOT NULL
-                  CONSTRAINT check_address1
-                    CHECK(TRIM(address1) <> ''),
-  address2      TEXT,
-  city          TEXT NOT NULL
-                  CONSTRAINT check_city
-                    CHECK(TRIM(city) <> ''),
-  county        TEXT NOT NULL
-                  CONSTRAINT check_county
-                    CHECK(TRIM(county) <> ''),
-  state         TEXT NOT NULL
-                  CONSTRAINT check_state
-                    CHECK(TRIM(state) <> ''),
-  country       TEXT NOT NULL
-                  CONSTRAINT check_country
-                    CHECK(TRIM(country) <> ''),
-  zip_code      TEXT,
-  phone         TEXT NOT NULL
-                  CONSTRAINT check_phone
-                    CHECK(TRIM(phone) <> ''),
-  /***
-  https://www.postgresql.org/docs/current/datatype-datetime.html
-  This stores date and time along with time zone information. PostgreSQL automatically converts the
-  timestamp to UTC for storage and adjusts it back based on the current time zone settings when
-  queried. 8 bytes in length.
-  ***/
-  created_at    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
--- fin.credentials has a one-to-zero or one-to-one (1:0..1) relationship with fin.customers; technically a customer row can exist
--- before its credentials row is inserted.
-CREATE TABLE IF NOT EXISTS fin.credentials(
-  /***
-  A column can be both a primary key (PK) and a foreign key (FK) in a database table. This design is used to represent a
-  one-to-one or one-to-zero relationship between two tables, ensuring that for every row in the child table there is exactly one
-  corresponding row in the parent table.
-  ***/
-  id               INT PRIMARY KEY  -- PK and FK.
-                   CONSTRAINT fk_credentials_to_customers
-                     REFERENCES fin.customers(id)
-                     ON DELETE CASCADE,
-  user_name        TEXT UNIQUE NOT NULL
-                     CONSTRAINT check_user_name
-                       CHECK(TRIM(user_name) <> ''),
-  password_hash    TEXT NOT NULL
-                     CONSTRAINT check_password_hash
-                       CHECK(TRIM(password_hash) <> ''),
-  email            TEXT NOT NULL
-                     CONSTRAINT uq_credentials_email UNIQUE
-                     CONSTRAINT check_email
-                       CHECK(TRIM(email) <> ''),
-  is_admin         BOOLEAN NOT NULL DEFAULT FALSE,
-  -- Store only failed attempts to save space and speed up queries. This is effective for simple
-  -- throttling.
-  failed_attempts  INT NOT NULL DEFAULT 0,
-  -- When tracking the last attempt time for a task, the initial value should generally be set to
-  -- NULL to represent that an attempt has not yet occurred.
-  created_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  last_attempt     TIMESTAMP WITH TIME ZONE DEFAULT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_credentials_users_slider_pagination
-  ON fin.credentials
-  USING btree(user_name COLLATE fin.euro_case_insensitive ASC,
-              user_name ASC,
-              id ASC);
-ANALYZE fin.credentials;
-
 CREATE TABLE IF NOT EXISTS fin.migration_history(
   migration_name  TEXT PRIMARY KEY,
   applied_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -533,31 +555,6 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO admin_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA fin
 GRANT USAGE, SELECT ON SEQUENCES TO admin_role;
 
-/***
-Add a row for the default admin account ONLY when the fin.customers table is empty.
-***/
-WITH fin.admin_customer AS (  -- Common Table Expression (CTE).
-  INSERT INTO fin.customers(
-    first_name,
-    last_name)
-  SELECT
-    'n/a',  -- Not applicable.
-    'n/a'
-  WHERE NOT EXISTS(SELECT 1 FROM fin.customers)
-  RETURNING id  -- Capture the auto-generated primary key.
-)
-INSERT INTO fin.credentials(
-  id,
-  user_name,
-  password_hash,
-  is_admin)
-SELECT
-  id,
-  'admin',
-  crypt('admin', gen_salt('bf', 10)),
-  TRUE
-FROM admin_customer;
-
 /********************************************************************************************************************************
                                              *** FUNCTIONS/STORED PROCEDURES ***
 ********************************************************************************************************************************/
@@ -579,8 +576,8 @@ CREATE OR REPLACE PROCEDURE fin.add_customer(
   IN p_zip_code TEXT,
   IN p_email TEXT,
   IN p_phone TEXT,
-
   IN p_base_slug TEXT,
+  IN p_db_prefix TEXT,
   INOUT o_tenant_id INT DEFAULT NULL,
   INOUT o_slug TEXT DEFAULT NULL,
   INOUT o_db_name TEXT DEFAULT NULL
@@ -592,11 +589,12 @@ This delimits the SP body using dollar-quoted string constants, which avoids the
 AS $$
 DECLARE
   v_attempt INT := 0;
-  v_pwd_hash TEXT;
   v_candidate TEXT := p_base_slug;
+  v_pwd_hash TEXT;
   v_suffix TEXT;
   v_err_cname TEXT;
   v_err_state TEXT;
+  v_db_part TEXT;
 --This block encloses the executable logic of the stored procedure's body.
 BEGIN
   -- First, insert into the 'customers' table and return the new id.
@@ -645,11 +643,18 @@ BEGIN
     p_user_name,
     v_pwd_hash,
     p_email);
-
-
---'tenant_' || o_tenant_id::TEXT uses only lowercase ASCII letters, digits, and an underscore—so it needs no extra sanitization and always stays well under PostgreSQL's 63-byte identifier limit (NAMEDATALEN - 1).
-  o_db_name := 'tenant_' || 'username'
-
+  /***
+  Postgres' default NAMEDATALEN is 64 bytes including the C null terminator ('\0'), which leaves 63 usable bytes for
+  unquoted (lowercase)/quoted (case-sensitive) identifiers like a database name.
+  Build an immutable, unquoted identifier <= 63 bytes:
+    'tenant_' (7) + prefix (<= 45) + '_' (1) + INT id (<= 10) = 63 bytes max.
+  ***/
+  v_db_part := RTRIM(LEFT(LOWER(REGEXP_REPLACE(COALESCE(p_db_prefix, ''), '[^a-z0-9_]+', '_', 'g')), 45), '_');
+  IF v_db_part = '' THEN
+    o_db_name := CONCAT('tenant_', CAST(o_tenant_id AS TEXT));
+  ELSE
+    o_db_name := 'tenant_' || v_db_part || '_' || o_tenant_id::TEXT;
+  END IF;
   /***
   All three inserts run inside the exact same transaction, and if any of them ultimately fails, Postgres rolls back all three
   together.
@@ -676,8 +681,8 @@ BEGIN
         status)
       VALUES(
         o_tenant_id,
-        v_candidate slug???,
-        o_db_name???,
+        v_candidate,
+        o_db_name,
         p_first_name,
         'pending');
       o_slug := v_candidate;
@@ -691,21 +696,23 @@ BEGIN
         GET STACKED DIAGNOSTICS
           v_err_state = RETURNED_SQLSTATE,
           v_err_cname = CONSTRAINT_NAME;
-      --
-      IF v_attempt > 4 OR NOT (  -- OR errors other than these two.
-        (v_err_state = '23505' AND v_err_cname = 'idx_tenants_slug_covering') OR
-        (v_err_state = '23514' AND v_err_cname = 'check_tenants_slug_reserved')
-      ) THEN
-        RAISE;  -- Hands the error off to the outer EXCEPTION block.
-      END IF;
-      -- 4 random hex chars from pgcrypto; keep total slug <= 63 chars.
-      /***
-      The check_tenants_slug_length constraint on fin.tenants enforces char_length(slug) BETWEEN 3 AND 63, so
-      rtrim(left(p_base_slug, 58), '-') || '-' || v_suffix reserves 1 byte for '-' plus 4 bytes for the hex suffix
-      (58 + 1 + 4 = 63) and never violates the table check on retry.
-      ***/
-      v_suffix := encode(gen_random_bytes(2), 'hex');
-      v_candidate := RTRIM(LEFT(p_base_slug, 58), '-') || '-' || v_suffix;
+        --
+        IF v_attempt > 4 OR NOT (  -- OR errors other than these two.
+          (v_err_state = '23505' AND v_err_cname = 'idx_tenants_slug_covering') OR
+          (v_err_state = '23514' AND v_err_cname = 'check_tenants_slug_reserved')
+        ) THEN
+          RAISE;  -- Hands the error off to the outer EXCEPTION block.
+        END IF;
+        /***
+        The check_tenants_slug_length constraint on fin.tenants enforces char_length(slug) BETWEEN 3 AND 63, so
+        rtrim(left(p_base_slug, 58), '-') || '-' || v_suffix reserves 1 byte for '-' plus 4 bytes for the hex suffix
+        (58 + 1 + 4 = 63) and never violates the table check on retry.
+        ***/
+        v_suffix := encode(gen_random_bytes(2), 'hex');
+        v_candidate := RTRIM(LEFT(p_base_slug, 58), '-') || '-' || v_suffix;
+        -- Logs each slug collision as it happens without firing on fatal errors that are about to re-raise.
+        RAISE NOTICE 'Slug collision on attempt %, retrying with %', v_attempt, v_candidate
+          USING DETAIL = 'sqlstate=' || v_err_state || ' constraint=' || v_err_cname;
     END;
   END LOOP;
 EXCEPTION  -- https://www.postgresql.org/docs/current/errcodes-appendix.html
@@ -722,11 +729,15 @@ EXCEPTION  -- https://www.postgresql.org/docs/current/errcodes-appendix.html
         RAISE EXCEPTION 'Email (%) is already registered. Please use another email.', p_email
           USING ERRCODE = '23505',
           CONSTRAINT = v_err_cname;
-      ELSE
+      --
+      WHEN 'uq_credentials_user_name' THEN
         -- Re-raise the exception to inform the caller and ensure rollback of the transaction.
         RAISE EXCEPTION 'Username (%) is already taken. Please choose another one.', p_user_name
           USING ERRCODE = '23505',
           CONSTRAINT = v_err_cname;
+      --
+      ELSE
+        RAISE;
     END CASE;
   --
   WHEN check_violation THEN
@@ -855,44 +866,24 @@ $$;
 /********************************************************************************************************************************
                                         *** TRIGGER FUNCTIONS/STORED PROCEDURES ***
 ********************************************************************************************************************************/
-CREATE OR REPLACE FUNCTION fin.customers_block_row_deletion()
+CREATE OR REPLACE FUNCTION fin.credentials_block_row_deletion()
 RETURNS TRIGGER
 LANGUAGE PLPGSQL
 AS $$
 BEGIN
-  /***
-  In a DELETE trigger, the special variable NEW is always NULL. You must use OLD.column_name to
-  grab the data from the row being removed.
-  ***/
-  IF OLD.id = 1 THEN
+  -- In a DELETE trigger, NEW is always NULL; read the row being removed from OLD.
+  IF OLD.id = 1 OR OLD.is_admin THEN
     RAISE EXCEPTION 'Deletion not allowed: This row is protected.';
   END IF;
-  -- Crucial: Return OLD so Postgres proceeds with the deletion.
+  -- Return OLD so Postgres proceeds with deleting non-protected rows.
   RETURN OLD;
 END;
 $$;
 
-CREATE OR REPLACE TRIGGER trg_customers_prevent_delete
-BEFORE DELETE ON fin.customers
-FOR EACH ROW
-EXECUTE FUNCTION fin.customers_block_row_deletion();
-
-CREATE OR REPLACE FUNCTION fin.customers_credentials_block_row_deletion()
-RETURNS TRIGGER
-LANGUAGE PLPGSQL
-AS $$
-BEGIN
-  IF OLD.is_admin = TRUE THEN
-    RAISE EXCEPTION 'Deletion not allowed: This row is protected.';
-  END IF;
-  RETURN OLD;
-END;
-$$;
-
-CREATE OR REPLACE TRIGGER trg_customers_credentials_prevent_delete
-BEFORE DELETE ON fin.customers_credentials
-FOR EACH ROW
-EXECUTE FUNCTION fin.customers_credentials_block_row_deletion();
+CREATE OR REPLACE TRIGGER trg_credentials_prevent_delete
+  BEFORE DELETE ON fin.credentials
+  FOR EACH ROW
+  EXECUTE FUNCTION fin.credentials_block_row_deletion();
 
 -- Block reserved slugs on INSERT/UPDATE, while allowing a tenant to reclaim its own old slug.
 CREATE OR REPLACE FUNCTION fin.enforce_reserved_slugs()
@@ -972,11 +963,3 @@ CREATE OR REPLACE TRIGGER trg_tenants_retire_old_slug
 
 SELECT CONCAT('*** Output from script, run ended at: ', NOW(), ' ***') AS msg \gset
 \qecho :msg
-
-
------
-UPDATE fin.tenants
-SET status = 'active',
-    updated_at = CURRENT_TIMESTAMP
-WHERE id = $1
-  AND status = 'pending';

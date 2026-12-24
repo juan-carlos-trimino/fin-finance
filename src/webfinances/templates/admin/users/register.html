@@ -21,11 +21,6 @@
       <input type="text" id="mname" name="mname" value="{{.Data.Mname}}" maxlength="256">
       <label class="label-red" for="lname">Last Name</label>
       <input type="text" id="lname" name="lname" value="{{.Data.Lname}}" required maxlength="256">
-      <label for="marketing">Marketing Consent</label>
-      <select class="cnt-select" id="marketing" name="marketing">
-        <option value="true" {{if eq .Data.Marketing "true"}} selected {{end}}>TRUE</option>
-        <option value="false" {{if eq .Data.Marketing "false"}} selected {{end}}>FALSE</option>
-      </select>
       <label class="label-red" for="bdate">Birth Date</label>
       <input type="date" id="bdate" name="bdate" value="{{.Data.Bdate}}" min="1899-12-31" max="2050-12-31" required/>
       <label for="gender">Gender</label>
@@ -39,6 +34,8 @@
       <input type="text" id="address2" name="address2" value="{{.Data.Address2}}" maxlength="256">
       <label class="label-red" for="city">City</label>
       <input type="text" id="city" name="city" value="{{.Data.City}}" required maxlength="256">
+      <label for="county">County</label>
+      <input type="text" id="county" name="county" value="{{.Data.County}}" required maxlength="256">
       <label class="label-red" for="state">State</label>
       <input type="text" id="state" name="state" value="{{.Data.State}}" required maxlength="256">
       <label class="label-red" for="country">Country</label>

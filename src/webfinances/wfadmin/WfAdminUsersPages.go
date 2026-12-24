@@ -122,10 +122,10 @@ func (u WfAdminUsersPages) AdminUsersPages(res http.ResponseWriter, req *http.Re
       Lname string
       Gender string
       Bdate string
-      Marketing string
       Address1 string
       Address2 string
       City string
+      County string
       State string
       Country string
       Zip_Code string
@@ -133,14 +133,15 @@ func (u WfAdminUsersPages) AdminUsersPages(res http.ResponseWriter, req *http.Re
       Phone string
       ErrMsg string
     }{ "std-wo-nav-menu", "Register User - Admin", logger.DatetimeFormat(), fields.CurrentButton, sessInfo.CSRFToken, "", "", "",
-       "", "", "male", time.Now().Format("2006-01-02"), "false", "", "", "", "", "", "", "", "", "" }
+       "", "", "male", time.Now().Format("2006-01-02"), "", "", "", "", "", "", "", "", "", "" }
     if req.Method == http.MethodPost {
       c := bank.Customer{}
       err := u.processUi1Form(req, &c)
       if err != nil {
         logger.LogError(err.Error(), correlationId)
       } else {
-        err = bank.DbAddCustomer(&c, context.Background(), correlationId)  //Db logs its own error.
+//jct        err = bank.DbAddCustomer(&c, context.Background(), correlationId)  //Db logs its own error.
+        _, err = bank.DbRegisterPendingTenant(context.Background(), &c)  //Db logs its own error.
       }
       //
       if err != nil {
@@ -151,14 +152,10 @@ func (u WfAdminUsersPages) AdminUsersPages(res http.ResponseWriter, req *http.Re
         td.Lname = c.Last_name
         td.Gender = c.Gender
         td.Bdate = c.Birth_date.Format("2006-01-02")
-        if c.Marketing {
-          td.Marketing = "true"
-        } else {
-          td.Marketing = "false"
-        }
         td.Address1 = c.Address1
         td.Address2 = bank.PtrString(c.Address2)
         td.City = c.City
+        td.County = bank.PtrString(c.County)
         td.State = c.State
         td.Country = c.Country
         td.Zip_Code = bank.PtrString(c.Zip_code)
@@ -406,16 +403,12 @@ func (u WfAdminUsersPages) processUi1Form(req *http.Request, c *bank.Customer) e
   c.Country = req.PostFormValue("country")
   c.Email = req.PostFormValue("email")
   c.Phone = req.PostFormValue("phone")
-  marketing := req.PostFormValue("marketing")
-  if strings.EqualFold(marketing, "true") {
-    c.Marketing = true
-  } else {
-    c.Marketing = false
-  }
   middle_name := req.PostFormValue("mname")
   c.Middle_name = bank.StringPtr(middle_name)
   address2 := req.PostFormValue("address2")
   c.Address2 = bank.StringPtr(address2)
+  county := req.PostFormValue("county")
+  c.County = bank.StringPtr(county)
   zip_code := req.PostFormValue("zip_code")
   c.Zip_code = bank.StringPtr(zip_code)
   originalDate := req.PostFormValue("bdate")

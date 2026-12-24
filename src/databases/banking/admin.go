@@ -25,7 +25,8 @@ in the query string. The library will then automatically rewrite the query to us
 ***/
 const (
   //Use placeholder syntax (like $1, $2) to safely pass parameters to the function, preventing SQL injection.
-  SP_ADD_CUSTOMER = "CALL fin.add_customer($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"
+  SP_ADD_CUSTOMER = "CALL fin.add_customer($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, " +
+                                          "$11, $12, $13, $14, $15, $16, $17, $18, NULL, NULL, NULL)"
   //Pass null for OUT parameter in the call.
   SP_AUTHENTICATE_USER = "CALL fin.authenticate_user($1, $2, $3, null, null)"
   //Change password.
@@ -98,10 +99,9 @@ const (
 )
 
 type Customer struct {
-  User_name, Password, First_name,Last_name, Gender, Address1, City, State, Country, Email, Phone string
-  Marketing bool
+  User_name, Password, First_name, Last_name, Gender, Address1, City, State, Country, Email, Phone, Base_slug, Db_prefix string
   //Nullable types.
-  Address2, Middle_name, Zip_code *string
+  Address2, Middle_name, County, Zip_code *string
   Birth_date *time.Time
 }
 
@@ -136,8 +136,8 @@ type CustomersContactDetails struct {  //Struct tags.
 func DbAddCustomer(c *Customer, ctx context.Context, correlationId string) error {
   db := GetBsInstance()
   //Use Exec when the stored procedure does not return a result set.
-  _, err := db.bsPool.Exec(ctx, SP_ADD_CUSTOMER, c.User_name, c.Password, c.First_name, c.Middle_name, c.Last_name, c.Marketing,
-    c.Birth_date, c.Gender, c.Address1, c.Address2, c.City, c.State, c.Country, c.Zip_code, c.Email, c.Phone)
+  _, err := db.bsPool.Exec(ctx, SP_ADD_CUSTOMER, c.User_name, c.Password, c.First_name, c.Middle_name, c.Last_name, c.Birth_date,
+    c.Gender, c.Address1, c.Address2, c.City, c.County, c.State, c.Country, c.Zip_code, c.Email, c.Phone)
   if err != nil {
     logger.LogError(fmt.Sprintf("SP fin.add_customer: %v", err), correlationId)
   } else {
