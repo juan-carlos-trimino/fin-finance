@@ -1,13 +1,4 @@
-/**************************************************************************************************
-Notes (Backup)
- To perform a dump.
- $ pg_dump finances > /tmp/finances.dump
- To restore (first create the database).
- $ psql finances < /tmp/finances.dump
- To time how long it takes to restore.
- $ time psql finances < /tmp/finances.dump
-**************************************************************************************************/
--- Online Banking System.
+-- Online Admin.
 
 -- FORCE psql to immediately exit and close the session if ANY error occurs.
 -- This ensures the session lock is never left hanging on a dead connection!
@@ -558,8 +549,7 @@ GRANT USAGE, SELECT ON SEQUENCES TO admin_role;
 /********************************************************************************************************************************
                                              *** FUNCTIONS/STORED PROCEDURES ***
 ********************************************************************************************************************************/
--- DROP PROCEDURE IF EXISTS fin.add_customer;
-CREATE OR REPLACE PROCEDURE fin.add_customer(
+CREATE OR REPLACE PROCEDURE fin.register_pending_tenant(
   IN p_user_name TEXT,
   IN p_password TEXT,
   IN p_first_name TEXT,
@@ -578,6 +568,7 @@ CREATE OR REPLACE PROCEDURE fin.add_customer(
   IN p_phone TEXT,
   IN p_base_slug TEXT,
   IN p_db_prefix TEXT,
+  IN p_correlation_id TEXT DEFAULT '-1',
   INOUT o_tenant_id INT DEFAULT NULL,
   INOUT o_slug TEXT DEFAULT NULL,
   INOUT o_db_name TEXT DEFAULT NULL
@@ -597,8 +588,25 @@ DECLARE
   v_db_part TEXT;
 --This block encloses the executable logic of the stored procedure's body.
 BEGIN
-  -- First, insert into the 'customers' table and return the new id.
+  /***
+  How control flows on a duplicate username or email: INSERT INTO fin.credentials sits outside the inner block, so its 23505
+  (unique_violation) jumps straight to the outer EXCEPTION block, rolls back fin.customers too, and preserves ERRCODE = '23505'
+  and CONSTRAINT for pgx.
+  ***/
+  v_pwd_hash := crypt(p_password, gen_salt('bf', 10));
+  -- First, insert into the 'credentials' table and return the new id.
+  INSERT INTO fin.credentials(
+    user_name,
+    password_hash,
+    email)
+  VALUES(
+    p_user_name,
+    v_pwd_hash,
+    p_email)
+  RETURNING id INTO o_tenant_id;  -- This makes the new 'id' available to the next statements.
+  --
   INSERT INTO fin.customers(
+    id,
     first_name,
     middle_name,
     last_name,
@@ -613,6 +621,7 @@ BEGIN
     zip_code,
     phone)
   VALUES(
+    o_tenant_id,
     p_first_name,
     p_middle_name,
     p_last_name,
@@ -625,24 +634,7 @@ BEGIN
     p_state,
     p_country,
     p_zip_code,
-    p_phone)
-  RETURNING id INTO o_tenant_id;  -- This makes the new 'id' available to the next statements.
-  /***
-  How control flows on a duplicate username or email: INSERT INTO fin.credentials sits outside the inner block, so its 23505
-  (unique_violation) jumps straight to the outer EXCEPTION block, rolls back fin.customers too, and preserves ERRCODE = '23505'
-  and CONSTRAINT for pgx.
-  ***/
-  v_pwd_hash := crypt(p_password, gen_salt('bf', 10));
-  INSERT INTO fin.credentials(
-    id,
-    user_name,
-    password_hash,
-    email)
-  VALUES(
-    o_tenant_id,
-    p_user_name,
-    v_pwd_hash,
-    p_email);
+    p_phone);
   /***
   Postgres' default NAMEDATALEN is 64 bytes including the C null terminator ('\0'), which leaves 63 usable bytes for
   unquoted (lowercase)/quoted (case-sensitive) identifiers like a database name.
@@ -711,8 +703,12 @@ BEGIN
         v_suffix := encode(gen_random_bytes(2), 'hex');
         v_candidate := RTRIM(LEFT(p_base_slug, 58), '-') || '-' || v_suffix;
         -- Logs each slug collision as it happens without firing on fatal errors that are about to re-raise.
-        RAISE NOTICE 'Slug collision on attempt %, retrying with %', v_attempt, v_candidate
-          USING DETAIL = 'sqlstate=' || v_err_state || ' constraint=' || v_err_cname;
+        RAISE NOTICE 'Slug collision on attempt % (sqlstate=%, constraint=%), retrying with %',
+          v_attempt,
+          COALESCE(v_err_state, ''),
+          COALESCE(v_err_cname, ''),
+          v_candidate
+          USING DETAIL = p_correlation_id;
     END;
   END LOOP;
 EXCEPTION  -- https://www.postgresql.org/docs/current/errcodes-appendix.html
@@ -749,66 +745,153 @@ EXCEPTION  -- https://www.postgresql.org/docs/current/errcodes-appendix.html
 END;
 $$;
 
-CREATE OR REPLACE PROCEDURE fin.authenticate_user(
-  IN puser_name TEXT,
-  IN ppassword TEXT,
-  IN correlation_id TEXT,
-  -- -2 -- Invalid (unknown) user.
-  -- -1 -- Authentication failed.
-  --  0 -- User authenticated.
-  OUT pout INT,
-  OUT pis_admin BOOL
+CREATE OR REPLACE PROCEDURE fin.finalize_tenant_deletion(
+  IN p_user_id INT
 )
 LANGUAGE PLPGSQL
 AS $$
 DECLARE
-  vmax_attempts CONSTANT INT := 3;
-  vbase_delay CONSTANT NUMERIC := 1;  -- Seconds.
-  vmin_delay CONSTANT NUMERIC := 0.5;  -- Seconds (500ms).
-  vmax_delay CONSTANT NUMERIC := 30;  -- Seconds.
-  vunknown_user_delay CONSTANT NUMERIC := 5;  -- Seconds.
-  vsleep_time NUMERIC := 0;
-  vfailed_attempts INT;
-  vhash TEXT;
+  v_is_admin BOOLEAN;
+  v_current_slug TEXT;
 BEGIN
-  pis_admin := false;
+  -- Lock the credential row and verify it exists and is not an admin.
+  SELECT
+    is_admin
+  INTO
+    v_is_admin
+  FROM fin.credentials
+  WHERE id = p_user_id
+  FOR UPDATE;
+  --
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'User (%) not found.', p_user_id
+      USING ERRCODE = 'P0002'; -- no_data_found
+  END IF;
+  --
+  IF v_is_admin THEN
+    RAISE EXCEPTION 'Cannot delete protected admin account (%).', p_user_id
+      USING ERRCODE = '42501';  -- insufficient_privilege
+  END IF;
+  -- Retire the tenant's current slug (if a tenant row exists) before cascade deletion.
+  SELECT
+    slug
+  INTO
+    v_current_slug
+  FROM fin.tenants
+  WHERE id = p_user_id;
+  --
+  IF FOUND AND v_current_slug IS NOT NULL AND v_current_slug <> '' THEN
+    INSERT INTO fin.reserved_slugs(
+      slug,
+      reason)
+    VALUES(
+      v_current_slug,
+      'retired_tenant')
+    ON CONFLICT (slug) DO NOTHING;
+  END IF;
+  -- Delete the parent row; ON DELETE CASCADE cleans up customers, tenants, and redirects.
+  DELETE FROM fin.credentials
+  WHERE id = p_user_id AND is_admin = FALSE;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE fin.prepare_tenant_deletion(
+  IN p_user_id INT,
+  INOUT o_db_name TEXT DEFAULT NULL
+)
+LANGUAGE PLPGSQL
+AS $$
+DECLARE
+  v_is_admin BOOLEAN;
+BEGIN
+  -- Lock the credential row and verify it exists and is not an admin.
+  SELECT
+    is_admin
+  INTO
+    v_is_admin
+  FROM fin.credentials
+  WHERE id = p_user_id
+  FOR UPDATE;
+  --
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'User (%) not found.', p_user_id
+      USING ERRCODE = 'P0002';  -- no_data_found
+  END IF;
+  --
+  IF v_is_admin THEN
+    RAISE EXCEPTION 'Cannot delete protected admin account (%).', p_user_id
+      USING ERRCODE = '42501';  -- insufficient_privilege
+  END IF;
+  -- Disable routing and return db_name (NULL if no tenant row exists yet).
+  UPDATE fin.tenants
+  SET
+    status = 'disabled',
+    updated_at = CURRENT_TIMESTAMP
+  WHERE id = p_user_id
+  RETURNING db_name INTO o_db_name;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE fin.authenticate_user(
+  IN p_user_name TEXT,
+  IN p_password TEXT,
+  IN p_correlation_id TEXT,
+  -- -2 -- Invalid (unknown) user.
+  -- -1 -- Authentication failed.
+  --  0 -- User authenticated.
+  OUT o_out INT,
+  OUT o_is_admin BOOL
+)
+LANGUAGE PLPGSQL
+AS $$
+DECLARE
+  v_max_attempts CONSTANT INT := 3;
+  v_base_delay CONSTANT NUMERIC := 1;  -- Seconds.
+  v_min_delay CONSTANT NUMERIC := 0.5;  -- Seconds (500ms).
+  v_max_delay CONSTANT NUMERIC := 30;  -- Seconds.
+  v_unknown_user_delay CONSTANT NUMERIC := 5;  -- Seconds.
+  v_sleep_time NUMERIC := 0;
+  v_failed_attempts INT;
+  v_hash TEXT;
+BEGIN
+  o_is_admin := false;
   SELECT
     password_hash
   INTO
-    vhash
-  FROM fin.customers_credentials
-  WHERE user_name = puser_name;
+    v_hash
+  FROM fin.credentials
+  WHERE user_name = p_user_name;
   /***
   The SELECT INTO statement in Postgres (without the STRICT keyword) sets a special variable
   called FOUND to TRUE if a row is returned, and FALSE if no row is found. No exception is raised
   automatically in this case, allowing you to check the condition and handle it gracefully.
   ***/
   IF NOT FOUND THEN  -- User not found; password can't be valid.
-    pout := -2;
-    RAISE NOTICE 'Unknown user (%); sleeping for % seconds', puser_name, vunknown_user_delay USING DETAIL = correlation_id;
+    o_out := -2;
+    RAISE NOTICE 'Unknown user (%); sleeping for % seconds', p_user_name, v_unknown_user_delay USING DETAIL = p_correlation_id;
     -- Pause the current session for the specified number of seconds (can be a decimal).
-    PERFORM pg_sleep(vunknown_user_delay);
+    PERFORM pg_sleep(v_unknown_user_delay);
   /***
   Use the crypt function to compare the provided password against the stored hash;
   the crypt function uses the salt from the stored hash to perform the comparison.
   ***/
-  ELSIF vhash = crypt(ppassword, vhash) THEN  -- User authenticated.
-    pout := 0;
-    UPDATE fin.customers_credentials
+  ELSIF v_hash = crypt(p_password, v_hash) THEN  -- User authenticated.
+    o_out := 0;
+    UPDATE fin.credentials
     SET
       failed_attempts = 0,
       last_attempt = CURRENT_TIMESTAMP
-    WHERE user_name = puser_name
-    RETURNING is_admin INTO pis_admin;
+    WHERE user_name = p_user_name
+    RETURNING is_admin INTO o_is_admin;
   ELSE  -- Authentication failed.
-    pout := -1;
-    UPDATE fin.customers_credentials
+    o_out := -1;
+    UPDATE fin.credentials
     SET
       failed_attempts = failed_attempts + 1,
       last_attempt = CURRENT_TIMESTAMP
-    WHERE user_name = puser_name
-    RETURNING failed_attempts INTO vfailed_attempts;
-    IF vfailed_attempts > vmax_attempts THEN
+    WHERE user_name = p_user_name
+    RETURNING failed_attempts INTO v_failed_attempts;
+    IF v_failed_attempts > v_max_attempts THEN
       /***
       The basic algorithm increases the wait time between each retry attempt, often calculated as
       base_delay * (2 ^ failed_attempts).
@@ -819,9 +902,9 @@ BEGIN
       The random() function supports a (min, max) syntax for integers and numeric types, returning
       a random value within the specified INCLUSIVE range.
       ***/
-      vsleep_time := RANDOM(vmin_delay, LEAST(vmax_delay, CAST(vbase_delay * POWER(2, vfailed_attempts) AS NUMERIC)));
-      RAISE NOTICE 'Attempt % failed; blocking for % seconds...', vfailed_attempts, vsleep_time USING DETAIL = correlation_id;
-      PERFORM pg_sleep(vsleep_time);
+      v_sleep_time := RANDOM(v_min_delay, LEAST(v_max_delay, CAST(v_base_delay * POWER(2, v_failed_attempts) AS NUMERIC)));
+      RAISE NOTICE 'Attempt % failed; blocking for % seconds...', v_failed_attempts, v_sleep_time USING DETAIL = p_correlation_id;
+      PERFORM pg_sleep(v_sleep_time);
     END IF;
   END IF;
 END;
@@ -831,8 +914,8 @@ CREATE OR REPLACE PROCEDURE fin.change_password(
   IN p_user_name TEXT,
   IN p_old_password TEXT,
   IN p_new_password TEXT,
-  IN correlation_id TEXT,
-  OUT ret BOOL
+  IN p_correlation_id TEXT,
+  OUT o_ret BOOL
 )
 LANGUAGE PLPGSQL
 /***
@@ -840,25 +923,26 @@ This delimits the SP body using dollar-quoted string constants, which avoids the
 ***/
 AS $$
 DECLARE
-  vpwd_hash TEXT;
+  v_pwd_hash TEXT;
 --This block encloses the executable logic of the stored procedure's body.
 BEGIN
-  ret := false;
+  o_ret := false;
   SELECT
     password_hash
   INTO
-    vpwd_hash
-  FROM fin.customers_credentials
+    v_pwd_hash
+  FROM fin.credentials
   WHERE user_name = p_user_name;
   IF NOT FOUND THEN  -- User not found; password can't be valid.
-    RAISE NOTICE 'Unknown user (%); password not changed.', p_user_name USING DETAIL = correlation_id;
-  ELSIF vpwd_hash = crypt(p_old_password, vpwd_hash) THEN  -- User authenticated.
-    vpwd_hash := crypt(p_new_password, gen_salt('bf', 10));
-    UPDATE fin.customers_credentials
+    RAISE NOTICE 'Unknown user (%); password not changed.', p_user_name
+      USING DETAIL = p_correlation_id;
+  ELSIF v_pwd_hash = crypt(p_old_password, v_pwd_hash) THEN  -- User authenticated.
+    v_pwd_hash := crypt(p_new_password, gen_salt('bf', 10));
+    UPDATE fin.credentials
     SET
-      password_hash = vpwd_hash
+      password_hash = v_pwd_hash
     WHERE user_name = p_user_name;
-    ret := true;
+    o_ret := true;
   END IF;
 END;
 $$;
@@ -866,24 +950,35 @@ $$;
 /********************************************************************************************************************************
                                         *** TRIGGER FUNCTIONS/STORED PROCEDURES ***
 ********************************************************************************************************************************/
-CREATE OR REPLACE FUNCTION fin.credentials_block_row_deletion()
+CREATE OR REPLACE FUNCTION fin.credentials_protect_admin()
 RETURNS TRIGGER
 LANGUAGE PLPGSQL
 AS $$
 BEGIN
   -- In a DELETE trigger, NEW is always NULL; read the row being removed from OLD.
-  IF OLD.id = 1 OR OLD.is_admin THEN
-    RAISE EXCEPTION 'Deletion not allowed: This row is protected.';
+  IF TG_OP = 'DELETE' AND OLD.is_admin THEN
+    RAISE EXCEPTION 'Deletion not allowed: This row is protected.'
+      USING ERRCODE = '42501';
   END IF;
-  -- Return OLD so Postgres proceeds with deleting non-protected rows.
-  RETURN OLD;
+  -- IS DISTINCT FROM TRUE handles both FALSE and NULL.
+  IF TG_OP = 'UPDATE' AND OLD.is_admin AND NEW.is_admin IS DISTINCT FROM TRUE THEN
+    RAISE EXCEPTION 'Demotion not allowed: Cannot clear is_admin on a protected admin row.'
+      USING ERRCODE = '42501';
+  END IF;
+  --
+  IF TG_OP = 'DELETE' THEN
+    -- Return OLD so Postgres proceeds with deleting non-protected rows.
+    RETURN OLD;
+  END IF;
+  -- Return NEW so Postgres proceeds with updating non-protected rows.
+  RETURN NEW;
 END;
 $$;
 
-CREATE OR REPLACE TRIGGER trg_credentials_prevent_delete
-  BEFORE DELETE ON fin.credentials
+CREATE OR REPLACE TRIGGER trg_credentials_protect_admin
+  BEFORE UPDATE OF is_admin OR DELETE ON fin.credentials
   FOR EACH ROW
-  EXECUTE FUNCTION fin.credentials_block_row_deletion();
+  EXECUTE FUNCTION fin.credentials_protect_admin();
 
 -- Block reserved slugs on INSERT/UPDATE, while allowing a tenant to reclaim its own old slug.
 CREATE OR REPLACE FUNCTION fin.enforce_reserved_slugs()
