@@ -8,9 +8,8 @@ package banking
 import (
   "context"
   "errors"
+  "finance/config"
   "fmt"
-  "math"
-  "math/rand"
   "time"
   "github.com/jackc/pgx/v5"
   "github.com/jackc/pgx/v5/pgconn"
@@ -19,18 +18,27 @@ import (
 )
 
 /***
-Notes:
-In pgx, you can use named arguments for stored procedures by using the pgx.NamedArgs type, where parameter names are prefixed with an @ symbol
-in the query string. The library will then automatically rewrite the query to use positional parameters ($1, $2, etc.) before execution.
+In Postgres' wire protocol, RAISE EXCEPTION sends an ErrorResponse packet and aborts the call immediately, whereas
+(config.ConnConfig.)OnNotice only listens for non-fatal NoticeResponse packets (RAISE NOTICE, INFO, WARNING, LOG, DEBUG).
+
+Who receives each message
+* When called from Go (pgx/v5): pgx decodes the ErrorResponse into *pgconn.PgError (pgErr.Code, pgErr.Message, pgErr.Detail,
+  pgErr.Hint, pgErr.ConstraintName) and returns it in err.
+* When called in isolation from psql or a SQL client: psql receives that same ErrorResponse and prints ERROR:... (along with
+  DETAIL: if set) to stderr.
 ***/
 const (
   //Use placeholder syntax (like $1, $2) to safely pass parameters to the function, preventing SQL injection.
-  SP_ADD_CUSTOMER = "CALL fin.add_customer($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, " +
-                                          "$11, $12, $13, $14, $15, $16, $17, $18, NULL, NULL, NULL)"
+  // SP_ADD_CUSTOMER = "CALL fin.add_customer($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, " +
+  //                                         "$11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL)"
+  SP_REGISTER_PENDING_TENANT = "CALL fin.register_pending_tenant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, " +
+    "$11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL)"
   //Pass null for OUT parameter in the call.
-  SP_AUTHENTICATE_USER = "CALL fin.authenticate_user($1, $2, $3, null, null)"
+  SP_AUTHENTICATE_USER = "CALL fin.authenticate_user($1, $2, $3, NULL, NULL)"
   //Change password.
-  SP_CHANGE_PASSWORD = "CALL fin.change_password($1, $2, $3, $4, null)"
+  SP_CHANGE_PASSWORD = "CALL fin.change_password($1, $2, $3, $4, NULL)"
+  SP_FINALIZE_TENANT_DELETION = "CALL fin.finalize_tenant_deletion($1)"
+  SP_PREPARE_TENANT_DELETION = "CALL fin.prepare_tenant_deletion($1, NULL)"
   QR_UPSERT_USER_DATA =
    `INSERT INTO fin.user_data_vault(user_name, partition_name, partition_data)
     VALUES($1, $2, $3)
@@ -48,19 +56,19 @@ const (
    `SELECT partition_data
     FROM fin.user_data_vault
     WHERE user_name = $1 AND partition_name = $2;`
-  QR_DELETE_USER =
+  QR_DELETE_USER =//????????????????????
    `DELETE
     FROM fin.customers
     WHERE id = $1;`
   QR_SELECT_USERS =
    `SELECT
+     cc.id,
      cc.user_name,
-     c.id,
      c.first_name,
      c.middle_name,
      c.last_name
-    FROM fin.customers_credentials AS cc
-    INNER JOIN fin.customers AS c ON cc.id = c.id
+    FROM fin.credentials AS cc
+    INNER JOIN fin.customers AS c ON c.id = cc.id
     -- Seamless international case-insensitive range checks
     WHERE cc.user_name COLLATE fin.euro_case_insensitive >= $1  --Lower
       AND ($2::text IS NULL OR cc.user_name COLLATE fin.euro_case_insensitive < $2::text)  --Upper
@@ -80,14 +88,14 @@ const (
   match the physical dimensions of the composite B-Tree index. This ensures Postgres can execute a pure Index Scan or Index Only
   Scan, completely avoiding disastrous filesorts.
   ***/
-  QR_SELECT_USERS_WITH_CURSOR =  // next-page keyset query
+  QR_SELECT_USERS_WITH_CURSOR =  //Next-page keyset query.
    `SELECT
      cc.user_name,
-     c.id,
+     cc.id,
      c.first_name,
      c.middle_name,
      c.last_name
-    FROM fin.customers_credentials AS cc
+    FROM fin.credentials AS cc
     INNER JOIN fin.customers AS c ON cc.id = c.id
     WHERE ($1::text IS NULL OR cc.user_name COLLATE fin.euro_case_insensitive < $1::text)  -- upper slider range bound
       -- Keyset pagination seek matching the composite index dimensions exactly
@@ -99,7 +107,8 @@ const (
 )
 
 type Customer struct {
-  User_name, Password, First_name, Last_name, Gender, Address1, City, State, Country, Email, Phone, Base_slug, Db_prefix string
+  User_name, Password, First_name, Last_name, Gender, Address1, City, State, Country, Email, Phone, Base_slug, Db_prefix,
+  CorrelationId string
   //Nullable types.
   Address2, Middle_name, County, Zip_code *string
   Birth_date *time.Time
@@ -133,18 +142,19 @@ type CustomersContactDetails struct {  //Struct tags.
   Updated_at time.Time  `db:"updated_at"`
 }
 
-func DbAddCustomer(c *Customer, ctx context.Context, correlationId string) error {
-  db := GetBsInstance()
-  //Use Exec when the stored procedure does not return a result set.
-  _, err := db.bsPool.Exec(ctx, SP_ADD_CUSTOMER, c.User_name, c.Password, c.First_name, c.Middle_name, c.Last_name, c.Birth_date,
-    c.Gender, c.Address1, c.Address2, c.City, c.County, c.State, c.Country, c.Zip_code, c.Email, c.Phone)
-  if err != nil {
-    logger.LogError(fmt.Sprintf("SP fin.add_customer: %v", err), correlationId)
-  } else {
-    logger.LogInfo(fmt.Sprintf("SP fin.add_customer succeeded. Username: %s", c.User_name), correlationId)
-  }
-  return err
-}
+// func DbAddCustomer(c *Customer, ctx context.Context, correlationId string) error {
+//   db := GetBsInstance()
+//   //Use Exec when the stored procedure does not return a result set.
+//   _, err := db.bsPool.Exec(ctx, SP_REGISTER_PENDING_TENANT, c.User_name, c.Password, c.First_name, c.Middle_name,
+//     c.Last_name, c.Birth_date, c.Gender, c.Address1, c.Address2, c.City, c.County, c.State, c.Country, c.Zip_code, c.Email,
+//     c.Phone)
+//   if err != nil {
+//     logger.LogError(fmt.Sprintf("SP fin.register_pending_tenant: %v", err), correlationId)
+//   } else {
+//     logger.LogInfo(fmt.Sprintf("SP fin.register_pending_tenant succeeded. Username: %s", c.User_name), correlationId)
+//   }
+//   return err
+// }
 
 /***
 Hash in the backend/application layer, if possible: Hashing within the database can expose plain-text passwords in query logs. Hashing
@@ -296,104 +306,174 @@ func DbDeleteUser(ctx context.Context, primaryKey int, correlationId string) boo
   return true
 }
 
-func DbSelectMigrationNames(sqlFiles int, defaultUser, defaultPw, defaultDb, correlationId string) (bool, []string) {
+/***
+Connecting directly to targetDb and checking for SQLSTATE 3D000 (invalid_catalog_name) handles both the existence check and the
+fin.migration_history query in a single round-trip.
+
+Why connecting straight to targetDb works for both cases
+* When targetDb already exists (normal migration or retry): pgx.ConnectConfig connects straight to targetDb in one round-trip,
+  queries fin.migration_history, and returns true, dbMigrations without ever touching postgres.
+* When targetDb doesn't exist yet (first-time bootstrap before 000_*.sql runs): pgx.ConnectConfig fails immediately with
+  *pgconn.PgError where pgErr.Code == "3D000", which returns false, []string{} so ExecuteSqlScripts starts at index 0
+  (000_admin_db.sql or 000_tenant_db.sql) and creates it.
+***/
+func DbSelectMigrationNames(sqlFiles int, targetUser, targetPw, targetDb, correlationId string) (bool, []string) {
   db := GetBsInstance()
   ctx := context.Background()
-  //Get a copy of the config from the already-initialized pool.
-  cfg := db.bsPool.Config()
-  //Capture the target database name the pool is configured to use.
-  targetDb := cfg.ConnConfig.Database
-  //Point the copied connection config to the "postgres" database.
-  cfg.ConnConfig.Database = defaultDb  //postgres.
-  cfg.ConnConfig.User = defaultUser
-  cfg.ConnConfig.Password = defaultPw
-  //Open a temporary connection to "postgres" and run the check.
-  conn, err := pgx.ConnectConfig(ctx, cfg.ConnConfig)
-  if err != nil {
-    logger.LogError(fmt.Sprintf("DbSelectMigrationNames: Error connecting to %s: %v", defaultDb, err), correlationId)
-    return false, nil
-  }
-  defer conn.Close(ctx)
-  var exists bool = false
-  err = conn.QueryRow(ctx, QR_SELECT_DB_EXISTS, targetDb).Scan(&exists)
-  if err != nil {
-    logger.LogError(fmt.Sprintf("DbSelectMigrationNames: Error querying pg_database: %v", err), correlationId)
-    return false, nil
-  } else if !exists {
-    return exists, []string{}  //len = cap = 0
-  }
-  var dbMigrations []string = nil
-  //Query all applied migrations from the database in ASC order.
-  rows, err := db.bsPool.Query(ctx, QR_SELECT_MIGRATION_NAME)
-  if err != nil {
-    //Zero-Allocation Type Assertion to extract native Postgres Error codes.
-    var pgErr *pgconn.PgError
-    errExists := errors.As(err, &pgErr)
-    /***
-    Check native structural errors without any string conversions or memory allocations.
-    * If the database does not exist, Postgres returns error code 3D000 (invalid_catalog_name).
-    * If the database exists but the table is missing, Postgres returns code 42P01 (undefined_table).
-    ***/
-    if errExists && pgErr.Code == "42P01" {
-      logger.LogError("DbSelectMigrationNames: Migration history table missing.", correlationId)
-      return false, nil
-    } else {
-      //Performance optimization: Only use fmt.Sprintf inside the failure block where the application is crashing/returning false anyway.
-      logger.LogError(fmt.Sprintf("DbSelectMigrationNames: Query failed: %v", err), correlationId)
-      return false, nil
-    }
+  adminDb := db.bsPool.Config().ConnConfig.Database
+  var rows pgx.Rows
+  var err error
+  if targetDb == adminDb {
+    rows, err = db.bsPool.Query(ctx, QR_SELECT_MIGRATION_NAME)
   } else {
-    /***
-    Pre-allocate a string slice matching the maximum possible local files. By passing 0 for length and len(sqlFiles) for capacity,
-    the slice starts empty but guarantees ZERO heap allocations from resizing as it populates.
-    ***/
-    dbMigrations = make([]string, 0, sqlFiles)
-    /***
-    AppendRows automatically handles loop iterations, column parsing, and connection cleanup. Instead of creating a fresh slice
-    from scratch, it takes an already allocated slice, fills it directly from the database row stream, and returns the result.
-    ***/
-    dbMigrations, err = pgx.AppendRows(dbMigrations, rows, pgx.RowTo[string])
+    //Get a copy of the config from the already-initialized pool.
+    targetCfg := db.bsPool.Config()
+    //Point the copied connection config to the targetDb database.
+    targetCfg.ConnConfig.Database = targetDb
+    targetCfg.ConnConfig.User = targetUser
+    targetCfg.ConnConfig.Password = targetPw
+    targetConn, err := pgx.ConnectConfig(ctx, targetCfg.ConnConfig)
     if err != nil {
-      logger.LogError(fmt.Sprintf("DbSelectMigrationNames: Cannot parse migration history rows: %v", err), correlationId)
+      var pgErr *pgconn.PgError
+      if errors.As(err, &pgErr) && pgErr.Code == "3D000" {
+        return false, []string{}  //Database does not exist yet; run 000_*.sql bootstrap.
+      }
+      logger.LogError(fmt.Sprintf("DbSelectMigrationNames: Error connecting to %s: %v", targetDb, err), correlationId)
       return false, nil
     }
+    defer targetConn.Close(ctx)
+    rows, err = targetConn.Query(ctx, QR_SELECT_MIGRATION_NAME)
+  }
+  //
+  if err != nil {
+    var pgErr *pgconn.PgError
+    if errors.As(err, &pgErr) {
+      //If the database does not exist, Postgres returns error code 3D000 (invalid_catalog_name).
+      if pgErr.Code == "3D000" {
+        return false, []string{}
+      }
+      //If the database exists but the table is missing, Postgres returns code 42P01 (undefined_table).
+      if pgErr.Code == "42P01" {
+        logger.LogError("DbSelectMigrationNames: Migration history table missing.", correlationId)
+        return false, nil
+      }
+    }
+    logger.LogError(fmt.Sprintf("DbSelectMigrationNames: Query failed: %v", err), correlationId)
+    return false, nil
+  }
+  /***
+  Pre-allocate a string slice matching the maximum possible local files. By passing 0 for length and len(sqlFiles) for capacity,
+  the slice starts empty but guarantees ZERO heap allocations from resizing as it populates.
+  ***/
+  dbMigrations = make([]string, 0, sqlFiles)
+  /***
+  AppendRows automatically handles loop iterations, column parsing, and connection cleanup. Instead of creating a fresh slice
+  from scratch, it takes an already allocated slice, fills it directly from the database row stream, and returns the result.
+  ***/
+  dbMigrations, err = pgx.AppendRows(dbMigrations, rows, pgx.RowTo[string])
+  if err != nil {
+    logger.LogError(fmt.Sprintf("DbSelectMigrationNames: Cannot parse migration history rows: %v", err), correlationId)
+    return false, nil
   }
   return true, dbMigrations
 }
 
+/***
+DeleteUserAndTenantDB prepares deletion (blocking admin accounts and disabling routing), drops the physical tenant database outside
+any transaction, and delegates slug retirement plus deletion of the parent row from fin.credentials (cascading to fin.customers,
+fin.tenants, and fin.tenant_slug_redirects).
 
-//////////////////////
+Postgres forbids DROP DATABASE inside any transaction block -- and every procedure call or function runs inside a transaction
+context unless you run top-level SQL from the client. Split the deletion into two steps: remove the parent row in fin.credentials
+(returning db_name), then run DROP DATABASE from Go outside any transaction.
 
-
-
-//In this really short post, we will demonstrate how to implement a retry mechanism with exponential
-// backoff for failed operations in Go. This technique is particularly useful when interacting with
-//  external services or APIs that may occasionally fail or respond with errors.
-func retryWithExponentialBackoff(retries int, randomFactor float64, baseTime time.Duration, maxBackoff time.Duration) {
-  //Calculate the backoff interval using exponential backoff with a base time.
-  //Wait Time = (Base Time) * (2 ^ Number of Retries)
-  //The exponential factor here is 2^n, where n is the number of retries already made.
-  backoff := time.Duration(math.Min(float64(baseTime) * math.Pow(2, float64(retries)), float64(maxBackoff)))
-  // Add jitter to the backoff to avoid retry collisions.
-  //To prevent the request from retrying at the same interval as other requests, we add "jitter" or
-  //randomness to the wait time. A common approach is to add a random amount of time up to the
-  //calculated backoff time, which could look something like this:
-  //Randomized Wait Time = Wait Time + (Random Factor * Wait Time)
-  //If our random factor is 0.5 (or 50%), then after the second failed attempt, the actual wait
-  //time could be anywhere from 2 seconds to 3 seconds (2 seconds + 0.5 * 2 seconds).
-  //Float64 returns a pseudo-random number in the half-open interval [0.0,1.0) from the default Source.
-  jitter := time.Duration(rand.Float64() * float64(backoff) * randomFactor)
-  nextBackoff := backoff + jitter
-  // Sleep for the backoff interval before retrying.
-  time.Sleep(nextBackoff)
+Idempotent retry on failure: If DROP DATABASE or fin.finalize_tenant_deletion fails midway, re-running DeleteUserAndTenantDB succeeds
+cleanly -- fin.prepare_tenant_deletion updates status = 'disabled' again and returns the same db_name, DROP DATABASE IF EXISTS ignores
+3D000 if the database is already gone, and fin.finalize_tenant_deletion finishes retiring the slug and deleting the parent row.
+***/
+func DeleteUserAndTenantDB(ctx context.Context, userId int, correlationId string) bool {
+  db := GetBsInstance()
+  // Validate non-admin user, disable routing, and fetch db_name in one round-trip.
+  var dbName *string
+  err := db.bsPool.QueryRow(ctx, SP_PREPARE_TENANT_DELETION, userId).Scan(&dbName)
+  if err != nil {
+    logDbDeleteTenantError("Prepare tenant deletion failed", userId, err, correlationId)
+    return false
+  }
+  //Drop the physical tenant DB outside any transaction (autocommit on pool).
+  if dbName != nil && *dbName != "" {
+    /***
+    DROP DATABASE ... WITH (FORCE) terminates any lingering pooled connections to that tenant database before dropping it
+    (supported in PostgreSQL 13+), and pgx.Identifier{*dbName}.Sanitize() safely quotes the identifier since DROP DATABASE cannot
+    take $1 bind parameters.
+    ***/
+    dropSQL := fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", pgx.Identifier{*dbName}.Sanitize())
+    if _, err := db.bsPool.Exec(ctx, dropSQL); err != nil {
+      var pgErr *pgconn.PgError
+      if !errors.As(err, &pgErr) || pgErr.Code != "3D000" {
+        logDbDeleteTenantError(fmt.Sprintf("Drop tenant db %s failed", *dbName), userId, err, correlationId)
+        return false
+      }
+    }
+  }
+  //Retire the current slug and cascade-delete fin.credentials atomically.
+  if _, err := db.bsPool.Exec(ctx, SP_FINALIZE_TENANT_DELETION, userId); err != nil {
+    logDbDeleteTenantError("Finalize tenant deletion failed", userId, err, correlationId)
+    return false
+  }
+  return true
 }
 
+func logDbDeleteTenantError(stage string, userID int, err error, correlationID string) {
+  var pgErr *pgconn.PgError
+  if errors.As(err, &pgErr) {
+    msg := fmt.Sprintf("%s for user_id=%d (sqlstate=%s): %s", stage, userID, pgErr.Code, pgErr.Message)
+    logger.LogError(msg, correlationID)
+    return
+  }
+  logger.LogError(fmt.Sprintf("%s for user_id=%d: %s", stage, userID, err.Error()), correlationID)
+}
 
-// ValidatePassword checks password complexity requirements
-// func ValidatePassword(password string) error {
-//     if len(password) < 8 {
-//         return errors.New("password must be at least 8 characters")
-//     }
-//     // Add more password validation rules as needed
-//     return nil
-// }
+/***
+***/
+func ProvisionPendingTenant(ctx context.Context, tenant *PendingTenant, correlationId string) bool {
+  if tenant == nil || tenant.DbName == "" {
+    logger.LogError("Provision pending tenant failed: tenant or db_name is empty", correlationId)
+    return false
+  }
+  db := GetBsInstance()
+  //Create the physical tenant database outside any transaction (autocommit on pool).
+  ok := ExecuteSqlScripts("000_tenant_db.sql", config.GetEnv[string]("POSTGRES_PATH_TENANT_SCRIPT"),
+    config.GetEnv[string]("POSTGRES_ADMIN_DB"), config.GetEnv[string]("POSTGRES_ADMIN_USER"),
+    config.GetEnv[string]("POSTGRES_ADMIN_PASSWORD"), correlationId)
+  if !ok {
+    return false
+  }
+  //Activate the tenant so live routing starts serving tenant.Slug.
+  tag, err := db.bsPool.Exec(ctx,
+    `UPDATE fin.tenants
+     SET status = 'active',
+     updated_at = CURRENT_TIMESTAMP
+     WHERE id = $1 AND
+           status IN ('pending', 'active');`, tenant.Id)
+  if err != nil {
+    logDbProvisionTenantError(fmt.Sprintf("Activate tenant %s failed", tenant.DbName), tenant.Id, err, correlationId)
+    return false
+  }
+  //
+  if tag.RowsAffected() == 0 {
+    logger.LogError(fmt.Sprintf("Activate tenant failed for tenant_id=%d db_name=%s: no pending or active row found",
+      tenant.Id, tenant.DbName), correlationId)
+    return false
+  }
+  return true
+}
+
+func logDbProvisionTenantError(stage string, tenantId int, err error, correlationId string) {
+  var pgErr *pgconn.PgError
+  if errors.As(err, &pgErr) {
+    logger.LogError(fmt.Sprintf("[sqlstate=%s] %s for tenant_id=%d: %s", pgErr.Code, stage, tenantId, pgErr.Message), correlationId)
+    return
+  }
+  logger.LogError(fmt.Sprintf("%s for tenant_id=%d: %s", stage, tenantId, err.Error()), correlationId)
+}

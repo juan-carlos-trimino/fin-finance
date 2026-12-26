@@ -140,8 +140,12 @@ func (u WfAdminUsersPages) AdminUsersPages(res http.ResponseWriter, req *http.Re
       if err != nil {
         logger.LogError(err.Error(), correlationId)
       } else {
+        c.CorrelationId = correlationId
 //jct        err = bank.DbAddCustomer(&c, context.Background(), correlationId)  //Db logs its own error.
-        _, err = bank.DbRegisterPendingTenant(context.Background(), &c)  //Db logs its own error.
+        tenant := bank.DbRegisterPendingTenant(context.Background(), &c)  //Db logs its own error.
+        if tenant == nil {
+
+        }
       }
       //
       if err != nil {

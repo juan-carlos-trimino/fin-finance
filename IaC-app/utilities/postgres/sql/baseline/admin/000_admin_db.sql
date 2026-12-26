@@ -32,7 +32,6 @@ BEGIN
 END;
 $$;
 
-\getenv DB_NAME POSTGRES_ADMIN_DB
 /***
 Execute the function and pipe the result to a psql variable.
 For numbers, identifiers, and table names do not use single quotes (:var-name); for text strings, wrap the variable in single quotes
@@ -104,7 +103,7 @@ RESET session.user_pwd;
 /********************************************************************************************************************************
                                                      *** DATABASE ***
 ********************************************************************************************************************************/
-CREATE DATABASE :DB_NAME
+CREATE DATABASE :"DB_NAME"
 WITH
   OWNER = admin_role
   ALLOW_CONNECTIONS = TRUE
@@ -117,20 +116,30 @@ WITH
 /********************************************************************************************************************************
                              *** DATABASE ROLES AND PRIVILEGES (Database-level privileges) ***
 ********************************************************************************************************************************/
-GRANT CONNECT ON DATABASE :DB_NAME TO admin_user;
+GRANT CONNECT ON DATABASE :"DB_NAME" TO admin_user;
 -- GRANT ALL PRIVILEGES ON DATABASE finances TO admin_role;
 -- Revoke all privileges that are granted by default to the 'public' role.
-REVOKE ALL ON DATABASE :DB_NAME FROM public;
+REVOKE ALL ON DATABASE :"DB_NAME" FROM public;
 
 -- Connect to the database; instantly unlocks Lock 1.
-\c :DB_NAME
+\c :"DB_NAME"
 
--- LOCK 2: Protect Schema Actions (Tables, Indexes, Procedures).
 /***
-When \c executed, Lock 1 was destroyed. We must instantly acquire a new lock inside the 'finances' database connection context.
+LOCK 2: Protect baseline schema actions inside the target database.
+Lock 1 lived in the postgres database (defaultDb), and Lock 2 lives inside :"DB_NAME".
+
+What happens in the brief gap during \c :"DB_NAME"
+* Between Lock 1 release and Lock 2 acquire: When \c :"DB_NAME" closes the session on postgres and opens a new session on :"DB_NAME",
+  there is a tiny window before Lock 2 is acquired. If a second runner for the same database sneaks in during that window:
+  * If runner B is also running 000_*.sql, it acquires Lock 1 on postgres, sees does_db_exist(:'DB_NAME') is already true, and exits
+    cleanly with \q.
+  * If runner B is already running 001_*.sql against :"DB_NAME", it either grabs :'LOCK_ID'::bigint first (making runner A wait up
+    to 5s on Lock 2, or exit with 55P03 on timeout) or waits until runner A finishes Lock 2. Making the baseline DDL inside 000_*.sql
+    idempotent (CREATE SCHEMA IF NOT EXISTS fin;, CREATE TABLE IF NOT EXISTS fin.migration_history ...;) ensures even that rare
+    overlap leaves the database in the exact same state.
 ***/
 SET lock_timeout = '5s';
-SELECT pg_advisory_lock(9876543210);
+SELECT pg_advisory_lock(:'LOCK_ID'::bigint);
 
 /***
 Set the session to the new role. The role that is in force at the time of an object creation will own the object. Essentially,
@@ -171,7 +180,7 @@ If you need all users in a group to share the same search_path, use the followin
  Set at the Database Level: Apply the search_path to the database itself, so every new connection defaults to it.
 ***/
 --ALTER ROLE admin_role SET search_path = fin;
-ALTER DATABASE :DB_NAME SET search_path TO fin, public;
+ALTER DATABASE :"DB_NAME" SET search_path TO fin, public;
 
 /********************************************************************************************************************************
                                                        *** COLLATIONS ***
@@ -1053,6 +1062,12 @@ CREATE OR REPLACE TRIGGER trg_tenants_retire_old_slug
   FOR EACH ROW
   WHEN (OLD.slug IS DISTINCT FROM NEW.slug)
   EXECUTE FUNCTION fin.retire_old_tenant_slug();
+
+/***
+Session-level advisory locks (pg_advisory_lock) are automatically released when the psql session closes, so both \q (early exit)
+and normal script completion release the lock without needing an explicit pg_advisory_unlock.
+***/
+SELECT pg_advisory_unlock(:'LOCK_ID'::bigint);
 
 \qecho Creation of the database :'DB_NAME' and its objects was successful.
 

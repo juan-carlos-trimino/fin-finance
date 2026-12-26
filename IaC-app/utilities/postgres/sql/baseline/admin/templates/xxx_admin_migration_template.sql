@@ -9,7 +9,7 @@ SELECT CONCAT('*** Output from script, run began at: ', NOW(), ' ***') AS msg \g
 SELECT CONCAT('*** PostgreSQL version: ', (SELECT version()), ' ***') AS msg \gset
 \qecho :msg
 
--- LOCK: Protect Migration Application Sequence
+-- LOCK: Hashes per database rather than using one global lock across the whole cluster.
 SET lock_timeout = '5s';
 SELECT 'Confirmation: lock_timeout is set to ' || current_setting('lock_timeout') || '.';
 -- Using the same global 64-bit ID. This forces concurrent pods to wait.
@@ -22,13 +22,14 @@ SET search_path = fin, public;
 
 SELECT EXISTS(
   SELECT 1 FROM fin.migration_history WHERE migration_name = :'MIGRATION_NAME'
-) AS migration_exists \gset
+)::TEXT AS migration_exists \gset
 
 \if :migration_exists
   \qecho Migration :'MIGRATION_NAME' already applied, skipping...
   \q
 \else
   \qecho Applying migration :'MIGRATION_NAME'...
+  BEGIN;
   /******************************************************************************************************************************
                                       *** APPLY THE NEW UPGRADE HERE (BEGIN) ***
   *******************************************************************************************************************************
@@ -45,6 +46,7 @@ SELECT EXISTS(
   INSERT INTO fin.migration_history(migration_name)
     VALUES(:'MIGRATION_NAME')
     ON CONFLICT(migration_name) DO NOTHING;
+  COMMIT;
 
   \qecho Migration :'MIGRATION_NAME' applied successfully.
 \endif

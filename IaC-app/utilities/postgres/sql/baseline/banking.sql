@@ -1,23 +1,33 @@
 -- Online Banking System.
-SELECT 'Output from script, run began at: ' AS "Script Information",
-  NOW() AS "Date and Time Executed";
 
-DROP ROLE IF EXISTS admin_user;
+\set ON_ERROR_STOP on
+
+SELECT CONCAT('*** Output from script, run began at: ', NOW(), ' ***') AS msg \gset
+\qecho :msg
+
+SELECT CONCAT('*** PostgreSQL version: ', (SELECT version()), ' ***') AS msg \gset
+\qecho :msg
+
+
+
+
+-- DROP ROLE IF EXISTS admin_user;
 -- Create individual users.
-DO $$  -- The anonymous block executes procedural logic directly on the server.
-BEGIN
-  CREATE ROLE tenant_admin WITH LOGIN INHERIT PASSWORD '12345' NOSUPERUSER NOCREATEROLE NOCREATEDB CONNECTION LIMIT 5 IN ROLE admin_role;
-EXCEPTION
-  WHEN duplicate_object THEN
-    RAISE NOTICE 'Role "tenant_admin" already exists, skipping...';
-END
-$$;
+-- DO $$  -- The anonymous block executes procedural logic directly on the server.
+-- BEGIN
+--   CREATE ROLE tenant_admin WITH LOGIN INHERIT PASSWORD '12345' NOSUPERUSER NOCREATEROLE NOCREATEDB CONNECTION LIMIT 5 IN ROLE admin_role;
+-- EXCEPTION
+--   WHEN duplicate_object THEN
+--     RAISE NOTICE 'Role "tenant_admin" already exists, skipping...';
+-- END
+-- $$;
 
 /********************************************************************************************************************************
                                                      *** DATABASE ***
 ********************************************************************************************************************************/
-CREATE DATABASE check_registry
+CREATE DATABASE :DB_NAME
 WITH
+  --OWNER = fhsjkdsf
   ALLOW_CONNECTIONS = TRUE
   CONNECTION_LIMIT = -1  -- Unlimited connections.
   ENCODING = 'UTF8'
@@ -25,9 +35,12 @@ WITH
   LC_CTYPE = 'C.UTF8'  -- Define character classification rules.
   IS_TEMPLATE = FALSE  -- Only superusers or the database owner can clone the database.
   TEMPLATE = 'template0';
+/********************************************************************************************************************************
+                             *** DATABASE ROLES AND PRIVILEGES (Database-level privileges) ***
+********************************************************************************************************************************/
 
 -- Connect to the database.
-\c db_check_register
+\c :DB_NAME
 
 \qecho 'Current database version:'
 SELECT version();

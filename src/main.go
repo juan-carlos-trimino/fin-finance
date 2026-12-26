@@ -206,7 +206,9 @@ func main() {
   defer dbInstance.Close()
   dbInstance.VerifyConnection(context.Background(), falseCorrelationId)
   //Database.
-  ok := bank.ExecuteSqlScripts(falseCorrelationId)
+  ok := bank.ExecuteSqlScripts("000_admin_db.sql", config.GetEnv[string]("POSTGRES_PATH_ADMIN_SCRIPT"),
+    config.GetEnv[string]("POSTGRES_ADMIN_DB"), config.GetEnv[string]("POSTGRES_ADMIN_USER"),
+    config.GetEnv[string]("POSTGRES_ADMIN_PASSWORD"), falseCorrelationId)
   if !ok {
     panic("Call to ExecuteSqlScripts failed.")
   }

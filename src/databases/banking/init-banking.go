@@ -15,6 +15,7 @@ import (
   "github.com/jackc/pgx/v5/pgconn"
   "github.com/jackc/pgx/v5/pgxpool"
   "github.com/juan-carlos-trimino/go-logger"
+  "hash/fnv"
   "os"
   "os/exec"
   "regexp"
@@ -52,15 +53,6 @@ var (
   ***/
   bsOnce sync.Once
 )
-
-const (
-  //Any random 64-bit integer, up to 9223372036854775807.
-  migrationLockValue int64 = 4829103948572019384
-)
-
-func getMigrationLockID() string {
-  return strconv.FormatInt(migrationLockValue, 10)
-}
 
 //Initialize the connection pool.
 func InitializeBsPool(ctx context.Context, correlationId string) *banking {
@@ -137,23 +129,15 @@ func GetBsInstance() (*banking) {
   }
 }
 
-func ExecuteSqlScripts(correlationId string) bool {
-  dirPath := config.GetEnv[string]("POSTGRES_PATH_ADMIN_SCRIPT")
+func ExecuteSqlScripts(bootstrapFile, dirPath, targetDb, targetUser, targetPw, correlationId string) bool {
   host := config.GetEnv[string]("POSTGRES_SERVICE")
   defaultUser := config.GetEnv[string]("POSTGRES_USER")
   defaultPw := config.GetEnv[string]("POSTGRES_PASSWORD")
   defaultDb := config.GetEnv[string]("POSTGRES_DB")
-  targetUser := config.GetEnv[string]("POSTGRES_ADMIN_USER")
-  targetPw := config.GetEnv[string]("POSTGRES_ADMIN_PASSWORD")
-  targetDb := config.GetEnv[string]("POSTGRES_ADMIN_DB")
   port := config.GetEnv[int]("PGPORT")
   pg_sslmode := config.GetEnv[string]("POSTGRES_SSLMODE")
   pg_connect_timeout := config.GetEnv[int]("POSTGRES_CONNECT_TIMEOUT")
   pg_app_name := config.GetEnv[string]("POSTGRES_APP_NAME")
-  //Connection pool.
-  connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s application_name=%s",
-    host, port, targetUser, targetPw, targetDb, pg_connect_timeout, pg_sslmode, pg_app_name)
-  logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), correlationId)
   if !isDbNameValid(targetDb) {
     logger.LogInfo("Invalid database name " + targetDb, correlationId)
     return false
@@ -169,7 +153,7 @@ func ExecuteSqlScripts(correlationId string) bool {
   }
   //Pre-allocate slice capacity based on the directory size to prevent resize-copy loops.
   var sqlFiles []string = make([]string, 0, len(files))
-  var does000AdminDbExist bool = false
+  var doesDbExist bool = false
   //Filter out non-SQL files and save SQL file names.
   for _, file := range files {
     if file.IsDir() {
@@ -193,8 +177,8 @@ func ExecuteSqlScripts(correlationId string) bool {
     if strLen > 4 && strings.EqualFold(name[strLen - 4:], ".sql") {
       sqlFiles = append(sqlFiles, name)
       //The string comparison only triggers until the file is found; case-insensitive check with 0 allocations.
-      if (!does000AdminDbExist && strings.EqualFold(name, "000_admin_db.sql")) {
-        does000AdminDbExist = true
+      if (!doesDbExist && strings.EqualFold(name, bootstrapFile)) {
+        doesDbExist = true
       }
     }
   }
@@ -202,21 +186,21 @@ func ExecuteSqlScripts(correlationId string) bool {
   Why Mandating the Bootstrap/Migration Files be Present
   1. It Guarantees "Idempotency" and Reproducibility
      In modern DevOps (CI/CD pipelines, Kubernetes, local staging), you need to be able to tear down a database and recreate it
-     exactly the same way every single time. If 000_admin_db.sql is missing, you can never spin up a fresh local development
+     exactly the same way every single time. If bootstrapFile is missing, you can never spin up a fresh local development
      environment or a temporary preview environment. Your code becomes dependent on a manual state (someone having created the
      database ahead of time).
   2. It Eliminates the "Ghost Migration" Danger
-     If 000_admin_db.sql is missing but the database exists, your program assumes everything is fine and proceeds to run the remaining
-     migration files. However, you have no guarantee that the pre-existing database matches the state 000_admin_db.sql was supposed to
+     If bootstrapFile is missing but the database exists, your program assumes everything is fine and proceeds to run the remaining
+     migration files. However, you have no guarantee that the pre-existing database matches the state bootstrapFile was supposed to
      create (it might be missing required schemas, extensions, or system roles).
   3. It Enforces Directory Integrity
      A migration directory should be treated as a single, immutable unit of truth. If individual .sql files are missing, it usually
      means a deployment failed, a git merge went wrong, or a developer forgot to commit a file. Silent fallbacks can accidentally
      mask serious human errors.
   ***/
-  if !does000AdminDbExist {  //Enforce directory completeness up front.
-    logger.LogError(fmt.Sprintf("The bootstrap script '000_admin_db.sql' is missing from %s. " +
-      "Migrations cannot be safely verified or executed without the root bootstrap file.", dirPath), correlationId)
+  if !doesDbExist {  //Enforce directory completeness up front.
+    logger.LogError(fmt.Sprintf("The bootstrap script '%s' is missing from %s. Migrations cannot be safely verified or " +
+      "executed without the root bootstrap file.", bootstrapFile, dirPath), correlationId)
     return false
   }
   /***
@@ -224,21 +208,21 @@ func ExecuteSqlScripts(correlationId string) bool {
   of resources. Spawning an OS subprocess (exec.Command) consumes significant CPU cycles and operating system overhead.
 
   We can track an execution starting index using a variable (e.g., var unappliedMigrations int).
-  * If the database is fresh, unappliedMigrations remains 0, running everything starting with 000_admin_db.sql.
+  * If the database is fresh, unappliedMigrations remains 0, running everything starting with bootstrapFile.
   * If the database is already up-to-date or partially migrated, unappliedMigrations will equal len(dbMigrations) + 1. This safely
-    bypasses 000_admin_db.sql (slot 0) plus all previously registered scripts, picking up exactly on the first unapplied file.
+    bypasses bootstrapFile (slot 0) plus all previously registered scripts, picking up exactly on the first unapplied file.
   ***/
   var unappliedMigrations int = 0
   //CRUCIAL: Sort files alphabetically so 000_admin_db runs before 001_admin_xxx.
   sort.Strings(sqlFiles)
   //Query all applied migrations from the database in ASC order.
-  dbExists, dbMigrations := DbSelectMigrationNames(len(sqlFiles), defaultUser, defaultPw, defaultDb, correlationId)
+  dbExists, dbMigrations := DbSelectMigrationNames(len(sqlFiles), targetUser, targetPw, targetDb, correlationId)
   if !dbExists && dbMigrations == nil {  //Fatal error; exit app.
     return false
   } else if dbExists {  //Check for possible migrations.
     /***
     Check once up front if the database records exceed the disk files. We use (len(sqlFiles) - 1) to account for the unlogged
-    000_admin_db.sql.
+    bootstrapFile.
     ***/
     if len(dbMigrations) > (len(sqlFiles) - 1) {
       logger.LogError("The database has more migrations recorded than files found on disk!", correlationId)
@@ -246,7 +230,7 @@ func ExecuteSqlScripts(correlationId string) bool {
     }
     //Direct Slice Comparison (Skipping index 0 because 000_admin_db isn't in migrations).
     for idx, dbMig := range dbMigrations {
-      //Offset the index by +1 because sqlFiles[0] is 000_admin_db.sql.
+      //Offset the index by +1 because sqlFiles[0] is bootstrapFile.
       fileIdx := idx + 1
       //Strip the .sql extension so it matches the string stored in the database; using zero-allocation.
       strLen := len(sqlFiles[fileIdx])
@@ -260,7 +244,7 @@ func ExecuteSqlScripts(correlationId string) bool {
     //Save the next unapplied file position.
     unappliedMigrations = len(dbMigrations) + 1
     /***
-    Check if the environment is fully caught up with no new files pending; we add 1 to dbMigrations to account for 000_admin_db.sql
+    Check if the environment is fully caught up with no new files pending; we add 1 to dbMigrations to account for bootstrapFile
     which isn't logged in the migrations table.
     ***/
     if len(sqlFiles) == unappliedMigrations {
@@ -316,6 +300,7 @@ func ExecuteSqlScripts(correlationId string) bool {
   }
   //Track patches 1 to N separate from the root infrastructure bootstrap script.
   totalMigrations := len(sqlFiles) - 1
+  lockId := getMigrationLockId()
   //Iterate over the sorted files sequentially.
   for idx, fileName := range sqlFiles[unappliedMigrations:] {
     /***
@@ -333,7 +318,7 @@ func ExecuteSqlScripts(correlationId string) bool {
     if currentIdx == 0 {
       /***
       Scenario A (First Deploy / New Environment):
-      The database does not exist. 000_admin_db.sql runs entirely. It creates the database shell and executes every single standard
+      The database does not exist. bootstrapFile runs entirely. It creates the database shell and executes every single standard
       table layout or stored procedure inside it. It finishes successfully. Go then proceeds to look at your incremental patches
       (001_xxx.sql onwards).
       ***/
@@ -342,13 +327,14 @@ func ExecuteSqlScripts(correlationId string) bool {
       cmd = exec.Command("psql", "--quiet", "--tuples-only", "--no-align", "--echo-errors", connString,
         "-f", fileName,
         "-v", "ON_ERROR_STOP=1",
-        "-v", fmt.Sprintf("LOCK_ID=%s", getMigrationLockID()),
+        "-v", fmt.Sprintf("DB_NAME=%s", targetDb),
+        "-v", fmt.Sprintf("LOCK_ID=%s", getMigrationLockId()),
         "-v", "LOCK_TIMEOUT='5s'")  //Keep the single quotes in the string value.
     } else {
       /***
       Scenario B (Subsequent Application Boots):
       The database is already fully intact. Because it's alive, it implies that the baseline snapshot has already run completely on
-      a previous startup. Running 000_admin_db.sql again would be a waste of time and would error out trying to recreate existing
+      a previous startup. Running bootstrapFile again would be a waste of time and would error out trying to recreate existing
       tables. It hits the \q statement, exits gracefully with code 0, and allows Go to jump instantly to parsing the incremental
       patches.
       ***/
@@ -357,7 +343,7 @@ func ExecuteSqlScripts(correlationId string) bool {
       cmd = exec.Command("psql", "--quiet", "--tuples-only", "--no-align", "--echo-errors", connString,
         "-f", fileName,
         "-v", "ON_ERROR_STOP=1",
-        "-v", fmt.Sprintf("LOCK_ID=%s", getMigrationLockID()),
+        "-v", fmt.Sprintf("LOCK_ID=%s", getMigrationLockId()),
         "-v", "LOCK_TIMEOUT='5s'",  //Keep the single quotes in the string value.
         "-v", fmt.Sprintf("MIGRATION_NAME=%s", fileName[: len(fileName) - 4]))
     }
@@ -418,6 +404,32 @@ func ExecuteSqlScripts(correlationId string) bool {
     }
   }
   return true
+}
+
+/***
+getMigrationLockId returns a deterministic signed 64-bit Postgres advisory lock key scoped to targetDb so unrelated tenant
+signups run in parallel while concurrent runners targeting the same database serialize on the same lock.
+
+Derive the 64-bit advisory lock ID deterministically from targetDb using FNV-1a (fnv.New64a()) from Go's standard library -- every
+replica computes the exact same int64 for the same database name with zero coordination, while different tenant databases get
+completely independent locks.
+
+Why this works cleanly across replicas and psql
+* Identical across pods without shared state: Because FNV-1a 64-bit is deterministic across architectures and Go versions (unlike
+  maphash, which seeds randomly per process), two Kubernetes replicas migrating tenant_jdoe_42 at the same time compute the exact
+  same LOCK_ID.
+* No collisions with your int64(t.ID) lock: Adding the "migration:" namespace prefix separates migration script locks from any raw
+  tenant-ID advisory locks (pg_try_advisory_lock(t.ID)).
+* Valid SQL bigint literal (even when negative): Casting uint64 to int64 covers the full Postgres bigint range
+  (-9223372036854775808 to 9223372036854775807). Inside your .sql script, SELECT pg_advisory_lock(:LOCK_ID); accepts both positive
+  and negative integer literals directly without extra quoting.
+***/
+func getMigrationLockId(targetDb string) string {
+  h := fnv.New64a()
+  //Hashing "migration:" + targetDb gives a deterministic signed integer.
+  _, _ = h.Write([]byte("migration:"))
+  _, _ = h.Write([]byte(targetDb))
+  return strconv.FormatInt(int64(h.Sum64()), 10)
 }
 
 //StringPtr is a helper function to return a pointer to a string.

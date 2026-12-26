@@ -12,6 +12,7 @@ import (
   "regexp"
   "strings"
   "unicode"
+  "github.com/juan-carlos-trimino/go-logger"
 
   "github.com/jackc/pgx/v5/pgconn"
   "golang.org/x/text/runes"
@@ -79,9 +80,9 @@ var (
 
 
 type PendingTenant struct{
-  ID int
+  Id int
   Slug string
-  DBName string
+  DbName string
 }
 
 func isAllDigits(s string) bool {
@@ -161,35 +162,39 @@ func NormalizeSlug(raw string) string {
 /***
 Invokes fin.register_pending_tenant in a single round-trip and maps 23505 unique violations to typed sentinel errors.
 ***/
-func DbRegisterPendingTenant(ctx context.Context, c *Customer) (PendingTenant, error) {
+func DbRegisterPendingTenant(ctx context.Context, c *Customer) *PendingTenant {
   baseSlug := NormalizeSlug(c.User_name)
   dbPrefix := strings.ReplaceAll(baseSlug, "-", "_")
   var out PendingTenant
   db := GetBsInstance()
-  err := db.bsPool.QueryRow(ctx, SP_ADD_CUSTOMER, c.User_name, c.Password, c.First_name, c.Middle_name, c.Last_name, c.Birth_date,
-    c.Gender, c.Address1, c.Address2, c.City, c.County, c.State, c.Country, c.Zip_code, c.Email, c.Phone, baseSlug, dbPrefix).
-    Scan(&out.ID, &out.Slug, &out.DBName)
+  err := db.bsPool.QueryRow(ctx, SP_REGISTER_PENDING_TENANT, c.User_name, c.Password, c.First_name, c.Middle_name, c.Last_name,
+    c.Birth_date, c.Gender, c.Address1, c.Address2, c.City, c.County, c.State, c.Country, c.Zip_code, c.Email, c.Phone, baseSlug,
+    dbPrefix, c.CorrelationId).Scan(&out.Id, &out.Slug, &out.DbName)
   if err != nil {
-    return PendingTenant{}, mapRegisterError(err)
+    logDbRegisterTenantError(c.User_name, err, c.CorrelationId)
+    return nil
   }
-  return out, nil
+  return &out
 }
 
-func mapRegisterError(err error) error {
+func logDbRegisterTenantError(userName string, err error, correlationID string) {
   var pgErr *pgconn.PgError
-  if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-    switch pgErr.ConstraintName {
-    case "uq_credentials_email":
-      return fmt.Errorf("%w: %w", ErrEmailTaken, err)
-    case "idx_tenants_slug_covering":
-      return fmt.Errorf("%w: %w", ErrSlugExhausted, err)
-    case "uq_credentials_user_name":
-      return fmt.Errorf("%w: %w", ErrUsernameTaken, err)
+  if errors.As(err, &pgErr) {
+    if pgErr.Code == "23505" {
+      switch pgErr.ConstraintName {
+      case "uq_credentials_user_name",
+           "uq_credentials_email",
+           "idx_tenants_slug_covering":
+        logger.LogError(fmt.Sprintf("[sqlstate=%s constraint=%s] %s", pgErr.Code, pgErr.ConstraintName, pgErr.Message), correlationID)
+        return
+      }
     }
+    logger.LogError(fmt.Sprintf("[sqlstate=%s] register pending tenant failed for user_name=%s: %s", pgErr.Code, userName,
+      pgErr.Message), correlationID)
+    return
   }
-  return fmt.Errorf("register pending tenant: %w", err)
+  logger.LogError(fmt.Sprintf("Register pending tenant failed for user_name=%s: %s", userName, err.Error()), correlationID)
 }
-
 
 
 
