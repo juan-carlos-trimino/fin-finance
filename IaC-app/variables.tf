@@ -385,13 +385,15 @@ variable postgres_script_path {
   type = string
 }
 
-# variable postgres_sql_path {//jct
-#   default = "./utilities/postgres/sql"
-#   type = string
-# }
-
 variable postgres_path_admin_scripts {
   description = "Path to the script to create the admin database."
+  default = "<required>"
+  sensitive = true
+  type = string
+}
+
+variable postgres_path_tenant_scripts {
+  description = "Path to the script to create the tenant databases."
   default = "<required>"
   sensitive = true
   type = string

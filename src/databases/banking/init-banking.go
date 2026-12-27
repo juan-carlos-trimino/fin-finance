@@ -8,6 +8,11 @@ package banking
 import (
   "bytes"
   "context"
+  "crypto/aes"
+  "crypto/cipher"
+  "crypto/rand"
+  "encoding/base64"
+  "encoding/hex"
   "errors"
   "fmt"
   "finance/config"
@@ -16,6 +21,7 @@ import (
   "github.com/jackc/pgx/v5/pgxpool"
   "github.com/juan-carlos-trimino/go-logger"
   "hash/fnv"
+  "io"
   "os"
   "os/exec"
   "regexp"
@@ -37,11 +43,12 @@ type banking struct {
 }
 
 var (
-  // Global package level scope (compiled exactly once at startup)
-  //Strict input validation: Allow only letters, numbers, and underscores.
-  //It stops malicious SQL characters (like ';', '--', '"') completely (preventing SQL injection).
-  isDbNameValid = regexp.MustCompile(`^[a-zA-Z0-9_]+$`).MatchString
-
+  /***
+  Restrict to lowercase ASCII identifiers up to PostgreSQL's 63-byte limit.
+  Strict input validation: Allow only letters, numbers, and underscores.
+  It stops malicious SQL characters (like ';', '--', '"') completely (preventing SQL injection).
+  ***/
+  isDbNameValid = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`).MatchString
   /***
   To avoid creating multiple connection pools, use the Singleton pattern.
   poolInstance holds the single instance of the singleton; it is initialized to nil.
@@ -300,7 +307,7 @@ func ExecuteSqlScripts(bootstrapFile, dirPath, targetDb, targetUser, targetPw, c
   }
   //Track patches 1 to N separate from the root infrastructure bootstrap script.
   totalMigrations := len(sqlFiles) - 1
-  lockId := getMigrationLockId()
+  lockId := getMigrationLockId(targetDb)
   //Iterate over the sorted files sequentially.
   for idx, fileName := range sqlFiles[unappliedMigrations:] {
     /***
@@ -315,6 +322,7 @@ func ExecuteSqlScripts(bootstrapFile, dirPath, targetDb, targetUser, targetPw, c
     }
     //Using key-value pairs.
     var cmd *exec.Cmd
+    env := os.Environ()
     if currentIdx == 0 {
       /***
       Scenario A (First Deploy / New Environment):
@@ -324,12 +332,22 @@ func ExecuteSqlScripts(bootstrapFile, dirPath, targetDb, targetUser, targetPw, c
       ***/
       connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s application_name=%s",
         host, port, defaultUser, defaultPw, defaultDb, pg_connect_timeout, pg_sslmode, pg_app_name)
-      cmd = exec.Command("psql", "--quiet", "--tuples-only", "--no-align", "--echo-errors", connString,
+      args := []string{
+        connString,
+        "--quiet",
+        "--tuples-only",
+        "--no-align",
+        "--echo-errors",
         "-f", fileName,
         "-v", "ON_ERROR_STOP=1",
-        "-v", fmt.Sprintf("DB_NAME=%s", targetDb),
-        "-v", fmt.Sprintf("LOCK_ID=%s", getMigrationLockId()),
-        "-v", "LOCK_TIMEOUT='5s'")  //Keep the single quotes in the string value.
+        "-v", fmt.Sprintf("TARGET_DB_NAME=%s", targetDb),
+        //"-v", fmt.Sprintf("TARGET_USER=%s", targetUser),
+        "-v", fmt.Sprintf("LOCK_ID=%s", lockId),
+        "-v", "LOCK_TIMEOUT='5s'",  //Keep the single quotes in the string value.
+      }
+      cmd = exec.Command("psql", args...)
+      //TENANT_USER_PWD supplies the new tenant role password without exposing it in argv.
+      env = append(env, "TENANT_USER_PWD=" + targetPw)
     } else {
       /***
       Scenario B (Subsequent Application Boots):
@@ -340,13 +358,23 @@ func ExecuteSqlScripts(bootstrapFile, dirPath, targetDb, targetUser, targetPw, c
       ***/
       connString := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s connect_timeout=%d sslmode=%s application_name=%s",
         host, port, targetUser, targetPw, targetDb, pg_connect_timeout, pg_sslmode, pg_app_name)
-      cmd = exec.Command("psql", "--quiet", "--tuples-only", "--no-align", "--echo-errors", connString,
+      args := []string{
+        connString,
+        "--quiet",
+        "--tuples-only",
+        "--no-align",
+        "--echo-errors",
         "-f", fileName,
         "-v", "ON_ERROR_STOP=1",
-        "-v", fmt.Sprintf("LOCK_ID=%s", getMigrationLockId()),
+        //"-v", fmt.Sprintf("TARGET_DB_NAME=%s", targetDb),
+        //"-v", fmt.Sprintf("TARGET_USER=%s", targetUser),
+        "-v", fmt.Sprintf("LOCK_ID=%s", lockId),
         "-v", "LOCK_TIMEOUT='5s'",  //Keep the single quotes in the string value.
-        "-v", fmt.Sprintf("MIGRATION_NAME=%s", fileName[: len(fileName) - 4]))
+        "-v", fmt.Sprintf("MIGRATION_NAME=%s", fileName[: len(fileName) - 4]),
+      }
+      cmd = exec.Command("psql", args...)
     }
+    cmd.Env = env
     //Tell the OS to run the psql process INSIDE the migration directory (0 new heap allocations).
     cmd.Dir = dirPath
     //Run the command and wait for it to finish; return its combined standard output and standard error.
@@ -432,6 +460,200 @@ func getMigrationLockId(targetDb string) string {
   return strconv.FormatInt(int64(h.Sum64()), 10)
 }
 
+
+
+
+
+
+/***
+SaveTenantDbPassword stores the AES-256-GCM encrypted PostgreSQL role password and key version for tenantsId.
+***/
+func SaveTenantDbPassword(ctx context.Context, tenantId int64, ciphertext string, keyVersion int16) error {
+  /***
+  Practical notes when wiring it into your tenant table
+  * Bind aad to an immutable column. Pass something that never changes for that tenant row (like
+    []byte(strconv.FormatInt(tenant.ID, 10))) rather than targetUser, so renaming targetUser later will not invalidate the
+    stored ciphertext.
+  * Store a key version column alongside it: Adding a small integer column (such as db_pwd_key_version SMALLINT NOT NULL
+    DEFAULT 1) lets you introduce key 2, re-encrypt rows in the background without touching PostgreSQL roles, and retire key 1
+    once no rows reference it.
+  * Column sizing: A 64-character hex password plus a 12-byte nonce and 16-byte GCM authentication tag totals 92 raw bytes,
+    which base64-encodes to 124 ASCII characters—TEXT holds it with no length limit to maintain.
+  ***/
+  //Concurrency: The WHERE ... AND (... OR ...) predicate stops a second worker from overwriting the first worker's ciphertext.
+  const query = `
+    UPDATE fin.tenants
+    SET
+      db_pwd_ciphertext = $1,
+      db_pwd_key_version = $2
+    WHERE id = $3 AND (db_pwd_ciphertext IS NULL OR db_pwd_ciphertext = '');
+  `
+  db := GetBsInstance()
+  tag, err := db.bsPool.Exec(ctx, query, ciphertext, keyVersion, tenantId)
+  if err != nil {
+    return fmt.Errorf("Update db_pwd_ciphertext for tenant %d: %w", tenantId, err)
+  }
+  //
+  if tag.RowsAffected() != 1 {
+    return fmt.Errorf("Update db_pwd_ciphertext for tenant %d: expected 1 row, updated %d", tenantId, tag.RowsAffected())
+  }
+  return nil
+}
+
+/***
+GenerateTenantDbPassword creates a random 64-character lowercase hex password (256 bits of entropy) safe for PostgreSQL roles and
+libpq without escaping.
+***/
+func GenerateTenantDbPassword() (string, error) {
+  buf := make([]byte, 32)
+  if _, err := rand.Read(buf); err != nil {
+    return "", fmt.Errorf("Generate tenant db password: %w", err)
+  }
+  return hex.EncodeToString(buf), nil
+}
+
+
+// EnsureOrLoadTenantDbPassword returns the plaintext PostgreSQL role password
+// for tenantId. If db_pwd_ciphertext is already stored on fin.tenants (for
+// example, when retrying a failed provisioning run), it looks up the matching
+// key version in masterKeys and decrypts it. Otherwise, it generates, encrypts,
+// and saves a new password under currentKeyVersion.
+func EnsureOrLoadTenantDbPassword(ctx context.Context, masterKeys map[int16][]byte, currentKeyVersion int16, tenantId int64) (string, error) {
+  const query = `
+    SELECT
+      db_pwd_ciphertext,
+      db_pwd_key_version
+    FROM fin.tenants
+    WHERE id = $1;
+  `
+  var storedCiphertext *string
+  var storedKeyVersion int16
+  db := GetBsInstance()
+  if err := db.bsPool.QueryRow(ctx, query, tenantId).Scan(&storedCiphertext, &storedKeyVersion); err != nil {
+    return "", fmt.Errorf("load db_pwd_ciphertext for tenant %d: %w", tenantId, err)
+  }
+  // Reuse the persisted password on retry so we never drift from a role
+  // password that 000_tenant_db.sql already applied.
+  if storedCiphertext != nil && *storedCiphertext != "" {
+    key, ok := masterKeys[storedKeyVersion]
+    if !ok {
+      return "", fmt.Errorf("missing master key for version %d (tenant %d)", storedKeyVersion, tenantId)
+    }
+    return LoadTenantDbPassword(key, tenantId, *storedCiphertext)
+  }
+  currentKey, ok := masterKeys[currentKeyVersion]
+  if !ok {
+    return "", fmt.Errorf("missing master key for current version %d (tenant %d)", currentKeyVersion, tenantId)
+  }
+  return CreateAndStoreTenantDbPassword(ctx, currentKey, currentKeyVersion, tenantId)
+}
+
+
+
+
+/***
+CreateAndStoreTenantDbPassword generates a new random DB password for tenantId, encrypts it with masterKey bound to tenantId,
+persists the ciphertext and keyVersion via SaveTenantDbPassword, and returns the plaintext password in memory for immediate
+psql provisioning.
+***/
+func CreateAndStoreTenantDbPassword(ctx context.Context, masterKey []byte, keyVersion int16, tenantId int64) (string, error) {
+  plainPwd, err := GenerateTenantDbPassword()
+  if err != nil {
+    return "", err
+  }
+  //Bind ciphertext to the immutable tenant Id so rows cannot be swapped.
+  aad := []byte(strconv.FormatInt(tenantId, 10))
+  encrypted, err := EncryptTenantSecret(masterKey, plainPwd, aad)
+  if err != nil {
+    return "", fmt.Errorf("Encrypt tenant %d db password: %w", tenantId, err)
+  }
+  //Save before running psql so a mid-run crash never leaves an orphaned role whose password was discarded.
+  if err := SaveTenantDbPassword(ctx, tenantId, encrypted, keyVersion); err != nil {
+    return "", fmt.Errorf("Store tenant %d db password: %w", tenantId, err)
+  }
+  return plainPwd, nil
+}
+
+/***
+LoadTenantDbPassword decrypts the stored ciphertext when opening a pool for tenantId.
+***/
+func LoadTenantDbPassword(masterKey []byte, tenantId int64, storedCiphertext string) (string, error) {
+  /***
+  Bind aad to an immutable column: Pass something that never changes for that tenant row (like
+  []byte(strconv.FormatInt(tenant.Id, 10))) rather than targetUser, so renaming targetUser later will not invalidate the stored
+  ciphertext.
+  ***/
+  aad := []byte(strconv.FormatInt(tenantId, 10))
+  plainPwd, err := DecryptTenantSecret(masterKey, storedCiphertext, aad)
+  if err != nil {
+    return "", fmt.Errorf("Load tenant %d db password: %w", tenantId, err)
+  }
+  return plainPwd, nil
+}
+
+/***
+EncryptTenantSecret encrypts plaintext with a 32-byte AES-256 key and binds the ciphertext to aad (for example, the tenant Id) so
+a stored value cannot be copied onto another tenant's row. Returns base64(nonce || ciphertext).
+***/
+func EncryptTenantSecret(key []byte, plaintext string, aad []byte) (string, error) {
+  if len(key) != 32 {
+    return "", errors.New("Encryption key must be exactly 32 bytes for AES-256")
+  }
+  block, err := aes.NewCipher(key)
+  if err != nil {
+    return "", fmt.Errorf("Create aes cipher: %w", err)
+  }
+  gcm, err := cipher.NewGCM(block)
+  if err != nil {
+    return "", fmt.Errorf("Create gcm: %w", err)
+  }
+  //Generate a fresh random 12-byte nonce on every encryption call.
+  nonce := make([]byte, gcm.NonceSize())
+  if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+    return "", fmt.Errorf("Generate nonce: %w", err)
+  }
+  sealed := gcm.Seal(nonce, nonce, []byte(plaintext), aad)
+  return base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+/***
+DecryptTenantSecret decodes and authenticates a value produced by EncryptTenantSecret using the same 32-byte key and aad.
+***/
+func DecryptTenantSecret(key []byte, encoded string, aad []byte) (string, error) {
+  if len(key) != 32 {
+    return "", errors.New("Encryption key must be exactly 32 bytes for AES-256")
+  }
+  raw, err := base64.StdEncoding.DecodeString(encoded)
+  if err != nil {
+    return "", fmt.Errorf("Decode ciphertext: %w", err)
+  }
+  block, err := aes.NewCipher(key)
+  if err != nil {
+    return "", fmt.Errorf("Create aes cipher: %w", err)
+  }
+  gcm, err := cipher.NewGCM(block)
+  if err != nil {
+    return "", fmt.Errorf("Create gcm: %w", err)
+  }
+  nonceSize := gcm.NonceSize()
+  if len(raw) < nonceSize {
+    return "", errors.New("Ciphertext too short")
+  }
+  nonce, ciphertext := raw[:nonceSize], raw[nonceSize:]
+  plaintext, err := gcm.Open(nil, nonce, ciphertext, aad)
+  if err != nil {
+    return "", fmt.Errorf("Decrypt tenant secret: %w", err)
+  }
+  return string(plaintext), nil
+}
+
+
+
+
+
+
+
+
 //StringPtr is a helper function to return a pointer to a string.
 func StringPtr(s string) *string {
   if s == "" {
@@ -492,81 +714,3 @@ func (bs *banking) Ping(ctx context.Context) error {
 func (bs *banking) Close() {
   bs.bsPool.Close()
 }
-
-
-/***
-
-package main
-
-import (
-  "context"
-  "fmt"
-  "os/exec"
-  "strings"
-  "sync"
-)
-
-// 1. Thread-safe registry to store memory mutexes per tenant database
-var tenantLockRegistry sync.Map
-
-// 2. Thread-safe registry to cache which tenants are fully built
-var provisionedTenants sync.Map
-
-func ProvisionTenantDatabase(ctx context.Context, connectionString string, targetDb string, sqlFilePath string) bool {
-  // ----------------------------------------------------
-  // STEP 1: FAST LOCAL EARLY EXIT
-  // ----------------------------------------------------
-  // If this Go app already fully built this tenant, exit immediately.
-  // Zero mutex contention, zero OS forks, zero network calls.
-  if _, alreadyDone := provisionedTenants.Load(targetDb); alreadyDone {
-    return true
-  }
-
-  // ----------------------------------------------------
-  // STEP 2: SCOPED MUTEX (No cross-tenant bottlenecks)
-  // ----------------------------------------------------
-  // Fetch or create a specific mutex JUST for this tenant database string.
-  actualLock, _ := tenantLockRegistry.LoadOrStore(targetDb, &sync.Mutex{})
-  tenantMutex := actualLock.(*sync.Mutex)
-
-  tenantMutex.Lock()
-  // Re-verify the check under the safety of the lock (Double-Checked Locking)
-  if _, alreadyDone := provisionedTenants.Load(targetDb); alreadyDone {
-    tenantMutex.Unlock()
-    return true
-  }
-  defer tenantMutex.Unlock()
-
-  // ----------------------------------------------------
-  // STEP 3: RUN THE PSQL COMMAND (Postgres takes the wheel)
-  // ----------------------------------------------------
-  // Go spins up the migration script. The script itself will execute
-  // its lock logic (e.g., SET lock_timeout = '5s'; SELECT pg_advisory_lock(hash);)
-  cmd := exec.Command("psql", connectionString, "-f", sqlFilePath)
-  out, err := cmd.CombinedOutput()
-
-  if err != nil {
-    outStr := string(out)
-    outLower := strings.ToLower(outStr)
-
-    // Catch your 5s lock timeout string or error code returned by the script
-    if strings.Contains(outStr, "55P03") || strings.Contains(outLower, "lock_timeout") || strings.Contains(outLower, "lock timeout") {
-      logger.LogError(fmt.Sprintf("[DB Session] Postgres aborted: Script could not acquire advisory lock for %s.", targetDb), correlationId)
-      return false
-    }
-
-    logger.LogError(fmt.Sprintf("Migration failed for tenant %s: %v\nOutput: %s", targetDb, err, outStr), correlationId)
-    return false
-  }
-
-  // ----------------------------------------------------
-  // STEP 4: MARK AS DONE LOCALLY
-  // ----------------------------------------------------
-  // Save to memory cache so subsequent goroutines bypass this entire process.
-  provisionedTenants.Store(targetDb, true)
-  return true
-}
-
-
-
-***/

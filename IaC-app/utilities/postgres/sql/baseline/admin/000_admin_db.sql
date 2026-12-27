@@ -1,5 +1,4 @@
 -- Online Admin.
-
 -- FORCE psql to immediately exit and close the session if ANY error occurs.
 -- This ensures the session lock is never left hanging on a dead connection!
 \set ON_ERROR_STOP on
@@ -11,7 +10,7 @@ SELECT CONCAT('*** PostgreSQL version: ', (SELECT version()), ' ***') AS msg \gs
 \qecho :msg
 
 -- LOCK 1: Protect Cluster Actions (Roles & Database Creation)
-SET lock_timeout = '5s';
+SET lock_timeout = :LOCK_TIMEOUT;
 SELECT 'Confirmation: lock_timeout is set to ' || current_setting('lock_timeout') || '.';
 SELECT pg_advisory_lock(:'LOCK_ID'::bigint);
 
@@ -41,9 +40,9 @@ boolean values as 't' and 'f' by default in query outputs (such as in the comman
 value using \gset, explicitly cast the function call to 'text' or 'varchar' in the SQL statement. This ensures psql stores the
 string "t" or "f" instead of a raw boolean type.
 ***/
-SELECT pg_temp.does_db_exist(:'DB_NAME')::TEXT AS db_exists \gset
+SELECT pg_temp.does_db_exist(:'TARGET_DB_NAME')::TEXT AS db_exists \gset
 \if :db_exists
-  \qecho Database :'DB_NAME' exists. Halting script execution...
+  \qecho Database :'TARGET_DB_NAME' exists. Halting script execution...
   \q
 \else
   -- Drop the temporary function; optional, it drops automatically when the session ends.
@@ -103,7 +102,7 @@ RESET session.user_pwd;
 /********************************************************************************************************************************
                                                      *** DATABASE ***
 ********************************************************************************************************************************/
-CREATE DATABASE :"DB_NAME"
+CREATE DATABASE :"TARGET_DB_NAME"
 WITH
   OWNER = admin_role
   ALLOW_CONNECTIONS = TRUE
@@ -116,27 +115,28 @@ WITH
 /********************************************************************************************************************************
                              *** DATABASE ROLES AND PRIVILEGES (Database-level privileges) ***
 ********************************************************************************************************************************/
-GRANT CONNECT ON DATABASE :"DB_NAME" TO admin_user;
+GRANT CONNECT ON DATABASE :"TARGET_DB_NAME" TO admin_user;
 -- GRANT ALL PRIVILEGES ON DATABASE finances TO admin_role;
 -- Revoke all privileges that are granted by default to the 'public' role.
-REVOKE ALL ON DATABASE :"DB_NAME" FROM public;
+REVOKE ALL ON DATABASE :"TARGET_DB_NAME" FROM public;
 
 -- Connect to the database; instantly unlocks Lock 1.
-\c :"DB_NAME"
+\c :"TARGET_DB_NAME"
 
 /***
 LOCK 2: Protect baseline schema actions inside the target database.
-Lock 1 lived in the postgres database (defaultDb), and Lock 2 lives inside :"DB_NAME".
+Lock 1 lived in the postgres database (defaultDb), and Lock 2 lives inside :"TARGET_DB_NAME".
 
-What happens in the brief gap during \c :"DB_NAME"
-* Between Lock 1 release and Lock 2 acquire: When \c :"DB_NAME" closes the session on postgres and opens a new session on :"DB_NAME",
-  there is a tiny window before Lock 2 is acquired. If a second runner for the same database sneaks in during that window:
-  * If runner B is also running 000_*.sql, it acquires Lock 1 on postgres, sees does_db_exist(:'DB_NAME') is already true, and exits
-    cleanly with \q.
-  * If runner B is already running 001_*.sql against :"DB_NAME", it either grabs :'LOCK_ID'::bigint first (making runner A wait up
-    to 5s on Lock 2, or exit with 55P03 on timeout) or waits until runner A finishes Lock 2. Making the baseline DDL inside 000_*.sql
-    idempotent (CREATE SCHEMA IF NOT EXISTS fin;, CREATE TABLE IF NOT EXISTS fin.migration_history ...;) ensures even that rare
-    overlap leaves the database in the exact same state.
+What happens in the brief gap during \c :"TARGET_DB_NAME"
+* Between Lock 1 release and Lock 2 acquire: When \c :"TARGET_DB_NAME" closes the session on postgres and opens a new session on
+  :"TARGET_DB_NAME", there is a tiny window before Lock 2 is acquired. If a second runner for the same database sneaks in during
+  that window:
+  * If runner B is also running 000_*.sql, it acquires Lock 1 on postgres, sees does_db_exist(:'TARGET_DB_NAME') is already true,
+    and exits cleanly with \q.
+  * If runner B is already running 001_*.sql against :"TARGET_DB_NAME", it either grabs :'LOCK_ID'::bigint first (making runner A
+    wait up to 5s on Lock 2, or exit with 55P03 on timeout) or waits until runner A finishes Lock 2. Making the baseline DDL
+    inside 000_*.sql idempotent (CREATE SCHEMA IF NOT EXISTS fin;, CREATE TABLE IF NOT EXISTS fin.migration_history ...;) ensures
+    even that rare overlap leaves the database in the exact same state.
 ***/
 SET lock_timeout = '5s';
 SELECT pg_advisory_lock(:'LOCK_ID'::bigint);
@@ -180,7 +180,7 @@ If you need all users in a group to share the same search_path, use the followin
  Set at the Database Level: Apply the search_path to the database itself, so every new connection defaults to it.
 ***/
 --ALTER ROLE admin_role SET search_path = fin;
-ALTER DATABASE :"DB_NAME" SET search_path TO fin, public;
+ALTER DATABASE :"TARGET_DB_NAME" SET search_path TO fin, public;
 
 /********************************************************************************************************************************
                                                        *** COLLATIONS ***
@@ -355,38 +355,42 @@ CREATE TABLE IF NOT EXISTS fin.tenants(
   NOT NULL Constraint: This is the only constraint specifically designed to enforce the presence of data and prohibit NULL values
   in a column.
   ***/
-  slug               TEXT NOT NULL
-                       -- Length between 3 and 63 characters.
-                       CONSTRAINT check_tenants_slug_length
-                         -- Cap slugs at 63 characters because DNS limits every individual subdomain label to 63 octets
-                         -- (RFC 1035 / RFC 1123).
-                         CHECK(char_length(slug) BETWEEN 3 AND 63)
-                       -- Lowercase alphanumeric + single hyphens, cannot start/end with hyphen.
-                       CONSTRAINT check_tenants_slug_format
-                         CHECK(slug ~ '^[a-z0-9]+(?:-[a-z0-9]+)*$'),
-                       -- Cannot be purely numeric.
-                       CONSTRAINT check_tenants_slug_not_numeric
-                         CHECK(slug !~ '^[0-9]+$'),
-                       -- Block Punycode and reserved environment prefixes/suffixes directly.
-                       CONSTRAINT check_tenants_slug_blocked_patterns
-                         CHECK(slug !~ '^(xn--|staging-|dev-|test-|prod-|internal-)' AND slug !~ '(-admin|-system)$'),
-  db_name            TEXT NOT NULL
-                       CONSTRAINT uq_tenants_db_name
-                         UNIQUE
-                       CONSTRAINT check_tenants_db_name
-                         CHECK(TRIM(db_name) <> ''),
-  display_name       TEXT NOT NULL,
-  status             TEXT NOT NULL DEFAULT 'pending'
-                       CONSTRAINT check_tenants_status
-                         CHECK(status IN ('pending', 'active', 'suspended', 'disabled')),
+  slug                TEXT NOT NULL
+                        -- Length between 3 and 63 characters.
+                        CONSTRAINT check_tenants_slug_length
+                          -- Cap slugs at 63 characters because DNS limits every individual subdomain label to 63 octets
+                          -- (RFC 1035 / RFC 1123).
+                          CHECK(char_length(slug) BETWEEN 3 AND 63)
+                        -- Lowercase alphanumeric + single hyphens, cannot start/end with hyphen.
+                        CONSTRAINT check_tenants_slug_format
+                          CHECK(slug ~ '^[a-z0-9]+(?:-[a-z0-9]+)*$'),
+                        -- Cannot be purely numeric.
+                        CONSTRAINT check_tenants_slug_not_numeric
+                          CHECK(slug !~ '^[0-9]+$'),
+                        -- Block Punycode and reserved environment prefixes/suffixes directly.
+                        CONSTRAINT check_tenants_slug_blocked_patterns
+                          CHECK(slug !~ '^(xn--|staging-|dev-|test-|prod-|internal-)' AND slug !~ '(-admin|-system)$'),
+  db_name             TEXT NOT NULL
+                        CONSTRAINT uq_tenants_db_name
+                          UNIQUE
+                        CONSTRAINT check_tenants_db_name
+                          CHECK(TRIM(db_name) <> ''),
+  display_name        TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'pending'
+                        CONSTRAINT check_tenants_status
+                          CHECK(status IN ('pending', 'active', 'suspended', 'disabled')),
+  db_pwd_ciphertext   TEXT,
+  db_pwd_key_version  SMALLINT NOT NULL DEFAULT 1
+                        CONSTRAINT check_tenants_db_pwd_key_version
+                          CHECK(db_pwd_key_version > 0),
   /***
   https://www.postgresql.org/docs/current/datatype-datetime.html
   This stores date and time along with time zone information. PostgreSQL automatically converts the timestamp to UTC for storage
   and adjusts it back based on the current time zone settings when queried. 8 bytes in length.
   Postgres applies DEFAULT CURRENT_TIMESTAMP exclusively during INSERT statements and never re-evaluates it on UPDATE.
   ***/
-  created_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
   -- Postgres only allows the INCLUDE clause on table-level UNIQUE (or PRIMARY KEY) constraints or standalone CREATE UNIQUE INDEX
   -- statements -- not inline on a column definition.
   CONSTRAINT idx_tenants_slug_covering
@@ -1069,7 +1073,7 @@ and normal script completion release the lock without needing an explicit pg_adv
 ***/
 SELECT pg_advisory_unlock(:'LOCK_ID'::bigint);
 
-\qecho Creation of the database :'DB_NAME' and its objects was successful.
+\qecho Creation of the database :'TARGET_DB_NAME' and its objects was successful.
 
 SELECT CONCAT('*** Output from script, run ended at: ', NOW(), ' ***') AS msg \gset
 \qecho :msg

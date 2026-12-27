@@ -527,6 +527,7 @@ module "fin-finances" {  # Using emptyDir.
       POSTGRES_USER = var.postgres_user
       POSTGRES_PASSWORD = var.postgres_password
       POSTGRES_PATH_ADMIN_SCRIPT = var.postgres_path_admin_scripts
+      POSTGRES_PATH_TENANT_SCRIPT = var.postgres_path_tenant_scripts
       POSTGRES_ADMIN_USER = var.postgres_admin_user
       POSTGRES_ADMIN_PASSWORD = var.postgres_admin_password
       POSTGRES_ADMIN_DB = var.postgres_admin_db

@@ -10,7 +10,7 @@ SELECT CONCAT('*** PostgreSQL version: ', (SELECT version()), ' ***') AS msg \gs
 \qecho :msg
 
 -- LOCK: Hashes per database rather than using one global lock across the whole cluster.
-SET lock_timeout = '5s';
+SET lock_timeout = :LOCK_TIMEOUT;
 SELECT 'Confirmation: lock_timeout is set to ' || current_setting('lock_timeout') || '.';
 -- Using the same global 64-bit ID. This forces concurrent pods to wait.
 SELECT pg_advisory_lock(:'LOCK_ID'::bigint);
@@ -29,6 +29,10 @@ SELECT EXISTS(
   \q
 \else
   \qecho Applying migration :'MIGRATION_NAME'...
+  /***
+  Wrap the upgrade DDL and the INSERT INTO fin.migration_history inside an explicit BEGIN; ... COMMIT; block so a failure halfway
+  through a multi-statement migration rolls back earlier statements instead of leaving partial changes behind.
+  ***/
   BEGIN;
   /******************************************************************************************************************************
                                       *** APPLY THE NEW UPGRADE HERE (BEGIN) ***
@@ -36,7 +40,7 @@ SELECT EXISTS(
   Keep the upgrade immutable: Once a migration script is deployed to production, never modify its contents. If you need to
   make a change (like altering a column), create a brand new upgrade  using this same template.
   ******************************************************************************************************************************/
-
+  <<< Add here >>>
   /******************************************************************************************************************************
                                        *** APPLY THE NEW UPGRADE HERE (END) ***
   ******************************************************************************************************************************/

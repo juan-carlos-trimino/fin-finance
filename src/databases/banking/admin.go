@@ -365,7 +365,7 @@ func DbSelectMigrationNames(sqlFiles int, targetUser, targetPw, targetDb, correl
   Pre-allocate a string slice matching the maximum possible local files. By passing 0 for length and len(sqlFiles) for capacity,
   the slice starts empty but guarantees ZERO heap allocations from resizing as it populates.
   ***/
-  dbMigrations = make([]string, 0, sqlFiles)
+  dbMigrations := make([]string, 0, sqlFiles)
   /***
   AppendRows automatically handles loop iterations, column parsing, and connection cleanup. Instead of creating a fresh slice
   from scratch, it takes an already allocated slice, fills it directly from the database row stream, and returns the result.

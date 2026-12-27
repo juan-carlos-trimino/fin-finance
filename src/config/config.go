@@ -27,6 +27,7 @@ func InitEnvDefaults() error {
     "POSTGRES_USER": "postgres",
     "POSTGRES_PASSWORD": "postgres",
     "POSTGRES_PATH_ADMIN_SCRIPT": "../IaC-app/utilities/postgres/sql/baseline/admin/",
+    "POSTGRES_PATH_TENANT_SCRIPT": "../IaC-app/utilities/postgres/sql/baseline/tenants/",
     "POSTGRES_ADMIN_DB": "finances",
     "POSTGRES_ADMIN_USER": "admin_user",
     "POSTGRES_ADMIN_PASSWORD": "12345",
