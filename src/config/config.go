@@ -1,6 +1,7 @@
 package config
 
 import (
+  "encoding/base64"
   "fmt"
   "os"
   "os/user"
@@ -8,11 +9,55 @@ import (
   "time"
 )
 
+var (
+  //CurrentDbPwdKeyVersion is stamped into fin.tenants.db_pwd_key_version whenever a new tenant password is encrypted.
+  CurrentDbPwdKeyVersion int16 = 1
+  //DbPwdMasterKeys maps each key version number to its raw 32-byte AES-256 key.
+  DbPwdMasterKeys map[int16][]byte
+)
+
+//decodeAes256Key decodes a base64 string and verifies it is exactly 32 bytes.
+func decodeAes256Key(envName string, encoded string) []byte {
+  key, err := base64.StdEncoding.DecodeString(encoded)
+  if err != nil || len(key) != 32 {
+    panic(fmt.Sprintf("%s must be base64 for exactly 32 bytes: %v", envName, err))
+  }
+  return key
+}
+
+/***
+Call config.InitDbPwdMasterKeys() once at the top of main(). Put it right next to the DB singleton initialization so the app fails
+fast on startup if TENANT_DB_PWD_KEY_V1 is missing or malformed.
+
+Require TENANT_DB_PWD_KEY_V1 while optionally loading TENANT_DB_PWD_KEY_V2 when present -- so pods running with only V1 start
+cleanly today, and adding V2 in Kubernetes later activates it automatically without breaking old rows.
+
+Zero-downtime rotation order in Kubernetes
+1. Add TENANT_DB_PWD_KEY_V2 to postgres-secret in Terraform while keeping TENANT_DB_PWD_KEY_V1 in place, then run terraform apply.
+2. Roll the Go Deployment (kubectl rollout restart) -- new tenants immediately encrypt under version 2, while existing rows
+   stamped with 1 still decrypt using DbPwdMasterKeys[1].
+3. Re-encrypt existing db_pwd_key_version = 1 rows in fin.tenants to version 2 (no PostgreSQL ALTER ROLE needed), and only remove
+   TENANT_DB_PWD_KEY_V1 once zero rows reference version 1.
+***/
+func InitDbPwdMasterKeys() {
+  keys := map[int16][]byte{
+    1: decodeAes256Key("TENANT_DB_PWD_KEY_V1", GetEnv[string]("TENANT_DB_PWD_KEY_V1")),
+  }
+  CurrentDbPwdKeyVersion = 1
+  if encodedV2 := os.Getenv("TENANT_DB_PWD_KEY_V2"); encodedV2 != "" {
+    keys[2] = decodeAes256Key("TENANT_DB_PWD_KEY_V2", encodedV2)
+    CurrentDbPwdKeyVersion = 2
+  }
+  DbPwdMasterKeys = keys
+}
+
 /***
 Call at the top of main() before environment variables are reqiored.
 
 InitEnvDefaults sets missing environment variables in the process environment so both the Go app and child processes (like psql)
 inherit them.
+
+CALL InitEnvDefaults() BEFORE config.InitDbPwdMasterKeys().
 ***/
 func InitEnvDefaults() error {
   defaults := map[string]string{
@@ -36,6 +81,8 @@ func InitEnvDefaults() error {
     "POSTGRES_SSLMODE": "disable",
     "POSTGRES_CONNECT_TIMEOUT": "4",
     "POSTGRES_APP_NAME": "terminal",
+    //Fixed dev-only key generated once via 'openssl rand -base64 32'.
+    "TENANT_DB_PWD_KEY_V1": "3MvWCXYScyr3hHn5CjyIae217XH2+yUOV9P3MdgGHmk=",
     "REDIS_SERVICE": "localhost:6379",
     "REDIS_PASSWORD": "redis_test",
     "PPROF": "false",
@@ -43,7 +90,12 @@ func InitEnvDefaults() error {
     "RUNNING_K8S": "false",
     "S3_STORAGE": "false",
   }
+  _, inK8s := os.LookupEnv("KUBERNETES_SERVICE_HOST")
   for key, defaultVal := range defaults {
+    //Never fall back to the local dev encryption key inside a Kubernetes pod.
+    if inK8s && key == "TENANT_DB_PWD_KEY_V1" {
+      continue
+    }
     //Only fills in keys that were neither set by Kubernetes nor baked into the image.
     if _, exists := os.LookupEnv(key); !exists {
       if err := os.Setenv(key, defaultVal); err != nil {

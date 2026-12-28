@@ -460,15 +460,47 @@ func getMigrationLockId(targetDb string) string {
   return strconv.FormatInt(int64(h.Sum64()), 10)
 }
 
+/***
+GenerateTenantDbPassword creates a random 64-character lowercase hex password (256 bits of entropy) safe for PostgreSQL roles and
+libpq without escaping.
+***/
+func GenerateTenantDbPassword() (string, error) {
+  buf := make([]byte, 32)
+  if _, err := rand.Read(buf); err != nil {
+    return "", fmt.Errorf("Generate tenant db password: %w", err)
+  }
+  return hex.EncodeToString(buf), nil
+}
 
-
-
-
+/***
+EncryptTenantSecret encrypts plaintext with a 32-byte AES-256 key and binds the ciphertext to aad (for example, the tenant Id) so
+a stored value cannot be copied onto another tenant's row. Returns base64(nonce || ciphertext).
+***/
+func EncryptTenantSecret(key []byte, plaintext string, aad []byte) (string, error) {
+  if len(key) != 32 {
+    return "", errors.New("Encryption key must be exactly 32 bytes for AES-256")
+  }
+  block, err := aes.NewCipher(key)
+  if err != nil {
+    return "", fmt.Errorf("Create aes cipher: %w", err)
+  }
+  gcm, err := cipher.NewGCM(block)
+  if err != nil {
+    return "", fmt.Errorf("Create gcm: %w", err)
+  }
+  //Generate a fresh random 12-byte nonce on every encryption call.
+  nonce := make([]byte, gcm.NonceSize())
+  if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+    return "", fmt.Errorf("Generate nonce: %w", err)
+  }
+  sealed := gcm.Seal(nonce, nonce, []byte(plaintext), aad)
+  return base64.StdEncoding.EncodeToString(sealed), nil
+}
 
 /***
 SaveTenantDbPassword stores the AES-256-GCM encrypted PostgreSQL role password and key version for tenantsId.
 ***/
-func SaveTenantDbPassword(ctx context.Context, tenantId int64, ciphertext string, keyVersion int16) error {
+func SaveTenantDbPassword(ctx context.Context, tenantId int, ciphertext string, keyVersion int16) error {
   /***
   Practical notes when wiring it into your tenant table
   * Bind aad to an immutable column. Pass something that never changes for that tenant row (like
@@ -501,68 +533,17 @@ func SaveTenantDbPassword(ctx context.Context, tenantId int64, ciphertext string
 }
 
 /***
-GenerateTenantDbPassword creates a random 64-character lowercase hex password (256 bits of entropy) safe for PostgreSQL roles and
-libpq without escaping.
-***/
-func GenerateTenantDbPassword() (string, error) {
-  buf := make([]byte, 32)
-  if _, err := rand.Read(buf); err != nil {
-    return "", fmt.Errorf("Generate tenant db password: %w", err)
-  }
-  return hex.EncodeToString(buf), nil
-}
-
-
-// EnsureOrLoadTenantDbPassword returns the plaintext PostgreSQL role password
-// for tenantId. If db_pwd_ciphertext is already stored on fin.tenants (for
-// example, when retrying a failed provisioning run), it looks up the matching
-// key version in masterKeys and decrypts it. Otherwise, it generates, encrypts,
-// and saves a new password under currentKeyVersion.
-func EnsureOrLoadTenantDbPassword(ctx context.Context, masterKeys map[int16][]byte, currentKeyVersion int16, tenantId int64) (string, error) {
-  const query = `
-    SELECT
-      db_pwd_ciphertext,
-      db_pwd_key_version
-    FROM fin.tenants
-    WHERE id = $1;
-  `
-  var storedCiphertext *string
-  var storedKeyVersion int16
-  db := GetBsInstance()
-  if err := db.bsPool.QueryRow(ctx, query, tenantId).Scan(&storedCiphertext, &storedKeyVersion); err != nil {
-    return "", fmt.Errorf("load db_pwd_ciphertext for tenant %d: %w", tenantId, err)
-  }
-  // Reuse the persisted password on retry so we never drift from a role
-  // password that 000_tenant_db.sql already applied.
-  if storedCiphertext != nil && *storedCiphertext != "" {
-    key, ok := masterKeys[storedKeyVersion]
-    if !ok {
-      return "", fmt.Errorf("missing master key for version %d (tenant %d)", storedKeyVersion, tenantId)
-    }
-    return LoadTenantDbPassword(key, tenantId, *storedCiphertext)
-  }
-  currentKey, ok := masterKeys[currentKeyVersion]
-  if !ok {
-    return "", fmt.Errorf("missing master key for current version %d (tenant %d)", currentKeyVersion, tenantId)
-  }
-  return CreateAndStoreTenantDbPassword(ctx, currentKey, currentKeyVersion, tenantId)
-}
-
-
-
-
-/***
 CreateAndStoreTenantDbPassword generates a new random DB password for tenantId, encrypts it with masterKey bound to tenantId,
 persists the ciphertext and keyVersion via SaveTenantDbPassword, and returns the plaintext password in memory for immediate
 psql provisioning.
 ***/
-func CreateAndStoreTenantDbPassword(ctx context.Context, masterKey []byte, keyVersion int16, tenantId int64) (string, error) {
+func CreateAndStoreTenantDbPassword(ctx context.Context, masterKey []byte, keyVersion int16, tenantId int) (string, error) {
   plainPwd, err := GenerateTenantDbPassword()
   if err != nil {
     return "", err
   }
   //Bind ciphertext to the immutable tenant Id so rows cannot be swapped.
-  aad := []byte(strconv.FormatInt(tenantId, 10))
+  aad := []byte(strconv.Itoa(tenantId))
   encrypted, err := EncryptTenantSecret(masterKey, plainPwd, aad)
   if err != nil {
     return "", fmt.Errorf("Encrypt tenant %d db password: %w", tenantId, err)
@@ -574,46 +555,63 @@ func CreateAndStoreTenantDbPassword(ctx context.Context, masterKey []byte, keyVe
   return plainPwd, nil
 }
 
+
+
+
+
+
+/***
+EnsureOrLoadTenantDbPassword returns the plaintext PostgreSQL role password for tenantId. If db_pwd_ciphertext is already stored
+on fin.tenants (for example, when retrying a failed provisioning run), it looks up the matching key version in masterKeys and
+decrypts it. Otherwise, it generates, encrypts, and saves a new password under currentKeyVersion.
+***/
+func EnsureOrLoadTenantDbPassword(ctx context.Context, tenantId int) (string, error) {
+  const query = `
+    SELECT
+      db_pwd_ciphertext,
+      db_pwd_key_version
+    FROM fin.tenants
+    WHERE id = $1;
+  `
+  var storedCiphertext *string
+  var storedKeyVersion int16
+  db := GetBsInstance()
+  if err := db.bsPool.QueryRow(ctx, query, tenantId).Scan(&storedCiphertext, &storedKeyVersion); err != nil {
+    return "", fmt.Errorf("Load db_pwd_ciphertext for tenant %d: %w", tenantId, err)
+  }
+  //Reuse the persisted password on retry so we never drift from a role password that 000_tenant_db.sql already applied.
+  if storedCiphertext != nil && *storedCiphertext != "" {
+    key, ok := config.DbPwdMasterKeys[storedKeyVersion]
+    if !ok {
+      return "", fmt.Errorf("Missing master key for version %d (tenant %d)", storedKeyVersion, tenantId)
+    }
+    return LoadTenantDbPassword(key, tenantId, *storedCiphertext)
+  }
+  currentKey, ok := config.DbPwdMasterKeys[config.CurrentDbPwdKeyVersion]
+  if !ok {
+    return "", fmt.Errorf("Missing master key for current version %d (tenant %d)", config.CurrentDbPwdKeyVersion, tenantId)
+  }
+  return CreateAndStoreTenantDbPassword(ctx, currentKey, config.CurrentDbPwdKeyVersion, tenantId)
+}
+
+
+
+
 /***
 LoadTenantDbPassword decrypts the stored ciphertext when opening a pool for tenantId.
 ***/
-func LoadTenantDbPassword(masterKey []byte, tenantId int64, storedCiphertext string) (string, error) {
+func LoadTenantDbPassword(masterKey []byte, tenantId int, storedCiphertext string) (string, error) {
   /***
   Bind aad to an immutable column: Pass something that never changes for that tenant row (like
   []byte(strconv.FormatInt(tenant.Id, 10))) rather than targetUser, so renaming targetUser later will not invalidate the stored
   ciphertext.
   ***/
-  aad := []byte(strconv.FormatInt(tenantId, 10))
+  aad := []byte(strconv.Itoa(tenantId))
   plainPwd, err := DecryptTenantSecret(masterKey, storedCiphertext, aad)
   if err != nil {
     return "", fmt.Errorf("Load tenant %d db password: %w", tenantId, err)
   }
   return plainPwd, nil
-}
-
-/***
-EncryptTenantSecret encrypts plaintext with a 32-byte AES-256 key and binds the ciphertext to aad (for example, the tenant Id) so
-a stored value cannot be copied onto another tenant's row. Returns base64(nonce || ciphertext).
-***/
-func EncryptTenantSecret(key []byte, plaintext string, aad []byte) (string, error) {
-  if len(key) != 32 {
-    return "", errors.New("Encryption key must be exactly 32 bytes for AES-256")
-  }
-  block, err := aes.NewCipher(key)
-  if err != nil {
-    return "", fmt.Errorf("Create aes cipher: %w", err)
-  }
-  gcm, err := cipher.NewGCM(block)
-  if err != nil {
-    return "", fmt.Errorf("Create gcm: %w", err)
-  }
-  //Generate a fresh random 12-byte nonce on every encryption call.
-  nonce := make([]byte, gcm.NonceSize())
-  if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-    return "", fmt.Errorf("Generate nonce: %w", err)
-  }
-  sealed := gcm.Seal(nonce, nonce, []byte(plaintext), aad)
-  return base64.StdEncoding.EncodeToString(sealed), nil
 }
 
 /***

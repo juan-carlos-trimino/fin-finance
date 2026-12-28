@@ -420,6 +420,12 @@ variable postgres_admin_db {
   type = string
 }
 
+variable tenant_db_pwd_key_v1 {
+  description = "Base64-encoded 32-byte AES-256 master key for tenant DB role passwords (version 1)."
+  type = string
+  sensitive = true
+}
+
 #########
 # Redis #
 #########

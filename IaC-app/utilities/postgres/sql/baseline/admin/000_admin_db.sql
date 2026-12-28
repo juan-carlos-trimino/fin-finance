@@ -363,7 +363,7 @@ CREATE TABLE IF NOT EXISTS fin.tenants(
                           CHECK(char_length(slug) BETWEEN 3 AND 63)
                         -- Lowercase alphanumeric + single hyphens, cannot start/end with hyphen.
                         CONSTRAINT check_tenants_slug_format
-                          CHECK(slug ~ '^[a-z0-9]+(?:-[a-z0-9]+)*$'),
+                          CHECK(slug ~ '^[a-z0-9]+(?:-[a-z0-9]+)*$')
                         -- Cannot be purely numeric.
                         CONSTRAINT check_tenants_slug_not_numeric
                           CHECK(slug !~ '^[0-9]+$'),
@@ -375,6 +375,11 @@ CREATE TABLE IF NOT EXISTS fin.tenants(
                           UNIQUE
                         CONSTRAINT check_tenants_db_name
                           CHECK(TRIM(db_name) <> ''),
+  db_user             TEXT NOT NULL
+                        CONSTRAINT uq_tenants_db_user
+                          UNIQUE
+                        CONSTRAINT check_tenants_db_user
+                          CHECK(db_user ~ '^[a-z_][a-z0-9_]{0,62}$' AND db_user NOT LIKE 'pg\_%' ESCAPE '\'),
   display_name        TEXT NOT NULL,
   status              TEXT NOT NULL DEFAULT 'pending'
                         CONSTRAINT check_tenants_status
@@ -395,7 +400,10 @@ CREATE TABLE IF NOT EXISTS fin.tenants(
   -- statements -- not inline on a column definition.
   CONSTRAINT idx_tenants_slug_covering
     UNIQUE (slug)
-    INCLUDE (id, db_name, status)
+    INCLUDE (id, db_name, status),
+  -- An 'active' row can never exist without an encrypted role password.
+  CONSTRAINT check_tenants_active_requires_db_pwd
+    CHECK(status <> 'active' OR (db_pwd_ciphertext IS NOT NULL AND db_pwd_ciphertext <> ''))
 );
 
 /***
@@ -584,7 +592,8 @@ CREATE OR REPLACE PROCEDURE fin.register_pending_tenant(
   IN p_correlation_id TEXT DEFAULT '-1',
   INOUT o_tenant_id INT DEFAULT NULL,
   INOUT o_slug TEXT DEFAULT NULL,
-  INOUT o_db_name TEXT DEFAULT NULL
+  INOUT o_db_name TEXT DEFAULT NULL,
+  INOUT o_db_user TEXT DEFAULT NULL
 )
 LANGUAGE PLPGSQL
 /***
@@ -656,9 +665,11 @@ BEGIN
   ***/
   v_db_part := RTRIM(LEFT(LOWER(REGEXP_REPLACE(COALESCE(p_db_prefix, ''), '[^a-z0-9_]+', '_', 'g')), 45), '_');
   IF v_db_part = '' THEN
-    o_db_name := CONCAT('tenant_', CAST(o_tenant_id AS TEXT));
+    o_db_name := CONCAT('t_', CAST(o_tenant_id AS TEXT));
+    o_db_user := CONCAT('u_', CAST(o_tenant_id AS TEXT));
   ELSE
-    o_db_name := 'tenant_' || v_db_part || '_' || o_tenant_id::TEXT;
+    o_db_name := 't_' || v_db_part || '_' || o_tenant_id::TEXT;
+    o_db_user := 'u_' || v_db_part || '_' || o_tenant_id::TEXT;
   END IF;
   /***
   All three inserts run inside the exact same transaction, and if any of them ultimately fails, Postgres rolls back all three
@@ -682,12 +693,14 @@ BEGIN
         id,
         slug,
         db_name,
+        db_user,
         display_name,
         status)
       VALUES(
         o_tenant_id,
         v_candidate,
         o_db_name,
+        o_db_user,
         p_first_name,
         'pending');
       o_slug := v_candidate;

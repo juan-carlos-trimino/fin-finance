@@ -533,6 +533,7 @@ module "fin-finances" {  # Using emptyDir.
       POSTGRES_ADMIN_DB = var.postgres_admin_db
       POSTGRES_SERVICE = local.svc_postgres_master
       POSTGRES_SSLMODE = var.postgres_sslmode
+      TENANT_DB_PWD_KEY_V1 = var.tenant_db_pwd_key_v1
       REDIS_SERVICE = "${local.svc_redis}:6379"
     }
     type = "Opaque"

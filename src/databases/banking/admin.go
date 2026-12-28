@@ -32,7 +32,7 @@ const (
   // SP_ADD_CUSTOMER = "CALL fin.add_customer($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, " +
   //                                         "$11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL)"
   SP_REGISTER_PENDING_TENANT = "CALL fin.register_pending_tenant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, " +
-    "$11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL)"
+    "$11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL, NULL)"
   //Pass null for OUT parameter in the call.
   SP_AUTHENTICATE_USER = "CALL fin.authenticate_user($1, $2, $3, NULL, NULL)"
   //Change password.
@@ -141,20 +141,6 @@ type CustomersContactDetails struct {  //Struct tags.
   Created_at time.Time  `db:"created_at"`
   Updated_at time.Time  `db:"updated_at"`
 }
-
-// func DbAddCustomer(c *Customer, ctx context.Context, correlationId string) error {
-//   db := GetBsInstance()
-//   //Use Exec when the stored procedure does not return a result set.
-//   _, err := db.bsPool.Exec(ctx, SP_REGISTER_PENDING_TENANT, c.User_name, c.Password, c.First_name, c.Middle_name,
-//     c.Last_name, c.Birth_date, c.Gender, c.Address1, c.Address2, c.City, c.County, c.State, c.Country, c.Zip_code, c.Email,
-//     c.Phone)
-//   if err != nil {
-//     logger.LogError(fmt.Sprintf("SP fin.register_pending_tenant: %v", err), correlationId)
-//   } else {
-//     logger.LogInfo(fmt.Sprintf("SP fin.register_pending_tenant succeeded. Username: %s", c.User_name), correlationId)
-//   }
-//   return err
-// }
 
 /***
 Hash in the backend/application layer, if possible: Hashing within the database can expose plain-text passwords in query logs. Hashing
@@ -441,11 +427,17 @@ func ProvisionPendingTenant(ctx context.Context, tenant *PendingTenant, correlat
     logger.LogError("Provision pending tenant failed: tenant or db_name is empty", correlationId)
     return false
   }
+  //Load the persisted password on retry or generate and store a new one before 000_tenant_db.sql creates the tenant role.
+  tenantUserPwd, err := EnsureOrLoadTenantDbPassword(ctx, tenant.Id)
+  if err != nil {
+    logDbProvisionTenantError(fmt.Sprintf("Ensure tenant db password for %s failed", tenant.DbName), tenant.Id, err, correlationId)
+    return false
+  }
   db := GetBsInstance()
   //Create the physical tenant database outside any transaction (autocommit on pool).
   ok := ExecuteSqlScripts("000_tenant_db.sql", config.GetEnv[string]("POSTGRES_PATH_TENANT_SCRIPT"),
     config.GetEnv[string]("POSTGRES_ADMIN_DB"), config.GetEnv[string]("POSTGRES_ADMIN_USER"),
-    config.GetEnv[string]("POSTGRES_ADMIN_PASSWORD"), correlationId)
+    tenantUserPwd, correlationId)
   if !ok {
     return false
   }

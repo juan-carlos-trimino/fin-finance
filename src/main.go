@@ -198,7 +198,8 @@ func main() {
   } else {
     logger.LogInfo("The current user is not running as root.", falseCorrelationId)
   }
-  // logger.LogInfo(fmt.Sprintf("Connection string: %s", connString), falseCorrelationId)
+  //InitDbPwdMasterKeys loads TENANT_DB_PWD_KEY_V1 at startup and panics if missing or invalid.
+  config.InitDbPwdMasterKeys()
   dbInstance := bank.InitializeBsPool(context.Background(), falseCorrelationId)
   if dbInstance == nil {
     panic("Call to InitializeBsPool failed.")

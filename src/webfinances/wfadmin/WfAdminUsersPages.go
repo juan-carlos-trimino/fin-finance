@@ -4,6 +4,8 @@ import (
   "context"
   "encoding/base64"
   "encoding/json"
+  "errors"
+  "finance/config"
   bank "finance/databases/banking" //Importing a package and assigning it a local alias.
   "finance/renderer"
   "fmt"
@@ -141,10 +143,22 @@ func (u WfAdminUsersPages) AdminUsersPages(res http.ResponseWriter, req *http.Re
         logger.LogError(err.Error(), correlationId)
       } else {
         c.CorrelationId = correlationId
-//jct        err = bank.DbAddCustomer(&c, context.Background(), correlationId)  //Db logs its own error.
-        tenant := bank.DbRegisterPendingTenant(context.Background(), &c)  //Db logs its own error.
-        if tenant == nil {
-
+        var pendingTenant *bank.PendingTenant
+        pendingTenant, err = bank.DbRegisterPendingTenant(context.Background(), &c)  //Db logs its own error.
+        if pendingTenant != nil {
+          var tenantPw string
+          tenantPw, err = bank.EnsureOrLoadTenantDbPassword(context.Background(), pendingTenant.Id)
+          if err != nil {
+            logger.LogError(err.Error(), correlationId)
+          } else {
+            ok := bank.ExecuteSqlScripts("000_tenant_db.sql", config.GetEnv[string]("POSTGRES_PATH_TENANT_SCRIPT"),
+              pendingTenant.DbName, pendingTenant.DbUser, tenantPw, correlationId)
+            if !ok {
+              err = errors.New("Cannot create the database for the user")
+            }
+          }
+        } else {
+          logger.LogError(err.Error(), correlationId)
         }
       }
       //
