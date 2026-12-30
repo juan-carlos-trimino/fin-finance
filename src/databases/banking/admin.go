@@ -23,11 +23,14 @@ import (
   "github.com/jackc/pgx/v5"
   "github.com/jackc/pgx/v5/pgconn"
   "github.com/juan-carlos-trimino/go-logger"
-//  "golang.org/x/crypto/bcrypt"
+  "golang.org/x/text/unicode/norm"
+  "golang.org/x/text/runes"
+  "golang.org/x/text/transform"
   "os"
   "os/exec"
   "sort"
   "strconv"
+  "unicode"
 )
 
 /***
@@ -41,9 +44,9 @@ Who receives each message
   DETAIL: if set) to stderr.
 ***/
 const (//????????????????
+  minSlugLen = 3
+  maxSlugLen = 63
   //Use placeholder syntax (like $1, $2) to safely pass parameters to the function, preventing SQL injection.
-  // SP_ADD_CUSTOMER = "CALL fin.add_customer($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, " +
-  //                                         "$11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL)"
   SP_REGISTER_PENDING_TENANT = "CALL fin.register_pending_tenant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, " +
     "$11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL, NULL)"
   //Pass null for OUT parameter in the call.
@@ -64,15 +67,10 @@ const (//????????????????
    `SELECT migration_name
     FROM fin.migration_history
     ORDER BY migration_name ASC;`
-  QR_SELECT_DB_EXISTS = "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1);"
   QR_SELECT_USER_DATA =
    `SELECT partition_data
     FROM fin.user_data_vault
     WHERE user_name = $1 AND partition_name = $2;`
-  QR_DELETE_USER =//????????????????????
-   `DELETE
-    FROM fin.customers
-    WHERE id = $1;`
   QR_SELECT_USERS =
    `SELECT
      cc.id,
@@ -119,6 +117,28 @@ const (//????????????????
     LIMIT $4;`
 )
 
+var (
+  ErrEmailTaken = errors.New("email is already registered")
+  ErrUsernameTaken = errors.New("username is already taken")
+  ErrSlugExhausted = errors.New("could not reserve a unique slug")
+  blockedPrefixes = []string{"xn--", "staging-", "dev-", "test-", "prod-", "internal-"}
+  blockedSuffixes = []string{"-admin", "-system"}
+  /***
+  Letters with strokes, slashes, or ligatures (ø, ł, đ, ß, æ, œ, þ) are standalone code points in Unicode with no canonical
+  decomposition, so after NFD they remain non-ASCII bytes and fall into your else if b.Len() > 0 separator branch (turning søren
+  into s-ren).
+  ***/
+  latinReplacer = strings.NewReplacer(
+    "ß", "ss", "ẞ", "ss",
+    "æ", "ae", "Æ", "ae",
+    "œ", "oe", "Œ", "oe",
+    "ø", "o", "Ø", "o",
+    "ł", "l", "Ł", "l",
+    "đ", "d", "Đ", "d",
+    "ð", "d", "Ð", "d",
+    "þ", "th", "Þ", "th")
+)
+
 type Customer struct {
   User_name, Password, First_name, Last_name, Gender, Address1, City, State, Country, Email, Phone, Base_slug, Db_prefix,
   CorrelationId string
@@ -126,7 +146,7 @@ type Customer struct {
   Address2, Middle_name, County, Zip_code *string
   Birth_date *time.Time
 }
-//???????
+
 type Users struct{
   UserName string `db:"user_name"`
   Id int `db:"id"`
@@ -138,21 +158,12 @@ type Users struct{
   MiddleName *string `db:"middle_name"`
   FirstName string `db:"first_name"`
 }
-//??????????
-type CustomersContactDetails struct {  //Struct tags.
-  Id int32  `db:"id"`
-  Birth_date *time.Time  `db:"birth_date"`
-  Gender string  `db:"gender"`
-  Address1 string  `db:"address1"`
-  Address2 *string  `db:"address2"`
-  City_name string  `db:"city_name"`
-  State_name string  `db:"state_name"`
-  Country_name string  `db:"country_name"`
-  Zip_code *string  `db:"zip_code"`
-  Email string  `db:"email"`
-  Phone string  `db:"phone"`
-  Created_at time.Time  `db:"created_at"`
-  Updated_at time.Time  `db:"updated_at"`
+
+type PendingTenant struct{
+  Id int
+  Slug string
+  DbName string
+  DbUser string
 }
 
 /***
@@ -268,7 +279,7 @@ func ExecuteSqlScripts(bootstrapFile, dirPath, targetDb, targetUser, targetPw, c
   //CRUCIAL: Sort files alphabetically so 000_admin_db runs before 001_admin_xxx.
   sort.Strings(sqlFiles)
   //Query all applied migrations from the database in ASC order.
-  dbExists, dbMigrations := DbSelectMigrationNames(len(sqlFiles), targetUser, targetPw, targetDb, correlationId)
+  dbExists, dbMigrations := dbSelectMigrationNames(len(sqlFiles), targetUser, targetPw, targetDb, correlationId)
   if !dbExists && dbMigrations == nil {  //Fatal error; exit app.
     return false
   } else if dbExists {  //Check for possible migrations.
@@ -490,7 +501,7 @@ Why connecting straight to targetDb works for both cases
   *pgconn.PgError where pgErr.Code == "3D000", which returns false, []string{} so ExecuteSqlScripts starts at index 0
   (000_admin_db.sql or 000_tenant_db.sql) and creates it.
 ***/
-func DbSelectMigrationNames(sqlFiles int, targetUser, targetPw, targetDb, correlationId string) (bool, []string) {
+func dbSelectMigrationNames(sqlFiles int, targetUser, targetPw, targetDb, correlationId string) (bool, []string) {
   db := GetBsInstance()
   ctx := context.Background()
   adminDb := config.GetEnv[string]("POSTGRES_ADMIN_DB")
@@ -590,9 +601,6 @@ func EncryptTenantSecret(key []byte, plaintext string, aad []byte) (string, erro
   return base64.StdEncoding.EncodeToString(sealed), nil
 }
 
-
-
-
 func DbAuthenticateUser(ctx context.Context, userName, password, correlationId string) (bool, bool) {
   db := GetBsInstance()
   var status int
@@ -689,57 +697,259 @@ func logDbDeleteUserAndTenant(stage string, userID int, err error, correlationID
   logger.LogError(fmt.Sprintf("%s for user_id=%d: %s", stage, userID, err.Error()), correlationID)
 }
 
-
-
-
-
 /***
-Hash in the backend/application layer, if possible: Hashing within the database can expose plain-text passwords in query logs. Hashing
-the password in your application code before sending it to the database is often a safer practice. This function should be used during
-user registration.
+Invokes fin.register_pending_tenant in a single round-trip and maps 23505 unique violations to typed sentinel errors.
 ***/
-// func HashAndSaltPassword(password, correlationId string) string {
-//   /***
-//   Use strong algorithms: Modern algorithms such as Argon2, bcrypt, or PBKDF2 are recommended over older ones like MD5 or SHA-1, which are
-//   considered broken for password hashing. Use GenerateFromPassword to hash & salt the password. The cost can be any value you want, but
-//   DefaultCost is a good starting point.
-//   ***/
-//   hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-//   if err != nil {
-//     logger.LogError(fmt.Sprintf("Error on DbHashAndSaltPassword: %v", err), correlationId)
-//     return ""
-//   }
-//   /***
-//   The resulting hash string includes the salt and all necessary parameters, which should be stored in the database. GenerateFromPassword
-//   returns a byte slice, so convert it to a string for storage.
-//   ***/
-//   return string(hash)
-// }
-/***
-func DbGetCustomersContactDetails(ctx context.Context, correlationId string) bool {
+func DbRegisterPendingTenant(ctx context.Context, c *Customer) (*PendingTenant, error) {
+  baseSlug := normalizeSlug(c.User_name)
+  dbPrefix := strings.ReplaceAll(baseSlug, "-", "_")
+  var out PendingTenant
   db := GetBsInstance()
-  var ok bool = true
-  //Call the function returning SETOF/TABLE. Use to read data and inspect rows.
-  rows, err := db.bsPool.Query(ctx, "SELECT * FROM fin.get_customers_contact_details()")
+  err := db.bsPool.QueryRow(ctx, SP_REGISTER_PENDING_TENANT, c.User_name, c.Password, c.First_name, c.Middle_name, c.Last_name,
+    c.Birth_date, c.Gender, c.Address1, c.Address2, c.City, c.County, c.State, c.Country, c.Zip_code, c.Email, c.Phone, baseSlug,
+    dbPrefix, c.CorrelationId).Scan(&out.Id, &out.Slug, &out.DbName, &out.DbUser)
   if err != nil {
-    logger.LogError(fmt.Sprintf("DbGetCustomersContactDetails: %v", err), correlationId)
-    ok = false
-  } else {
-    var users []CustomersContactDetails
-    //Automatically scans all rows into a slice of User structs.
-    users, err := pgx.CollectRows(rows, pgx.RowToStructByName[CustomersContactDetails])
-    if err != nil {
-      logger.LogError(fmt.Sprintf("DbGetCustomersContactDetails: %v", err), correlationId)
-      ok = false
-    } else {
-      for _, user := range users {
-        fmt.Printf("Id: %d, Birth_date: %v, Gender: %s, Address1: %s, Address2: %s, City_name: %s, State_name: %s, Country_name: %s, Zip_code: %s, Email: %s, Phone: %s, Created_at: %v, Updated_at: %v\n", user.Id, user.Birth_date.Format("2006-01-02"), user.Gender, user.Address1, PtrString(user.Address2), user.City_name, user.State_name, user.Country_name, PtrString(user.Zip_code), user.Email, user.Phone, user.Created_at, user.Updated_at)
+    logDbRegisterTenantError(c.User_name, err, c.CorrelationId)
+    return nil, err
+  }
+  return &out, nil
+}
+
+func logDbRegisterTenantError(userName string, err error, correlationID string) {
+  var pgErr *pgconn.PgError
+  if errors.As(err, &pgErr) {
+    if pgErr.Code == "23505" {
+      switch pgErr.ConstraintName {
+      case "uq_credentials_user_name",
+           "uq_credentials_email",
+           "idx_tenants_slug_covering":
+        logger.LogError(fmt.Sprintf("[sqlstate=%s constraint=%s] %s", pgErr.Code, pgErr.ConstraintName, pgErr.Message), correlationID)
+        return
       }
     }
+    logger.LogError(fmt.Sprintf("[sqlstate=%s] register pending tenant failed for user_name=%s: %s", pgErr.Code, userName,
+      pgErr.Message), correlationID)
+    return
   }
-  return ok
+  logger.LogError(fmt.Sprintf("Register pending tenant failed for user_name=%s: %s", userName, err.Error()), correlationID)
 }
+
+/***
+Converts a raw username or organization name into a DNS-safe base slug that satisfies fin.tenants CHECK constraints (3..63 chars,
+[a-z0-9-], non-numeric).
 ***/
+func normalizeSlug(raw string) string {
+  raw = latinReplacer.Replace(raw)
+  //Decompose accents (NFD) and drop combining marks, then lowercase.
+  t := transform.Chain(norm.NFD, runes.Remove(runes.In(unicode.Mn)), norm.NFC)
+  ascii, _, err := transform.String(t, raw)
+  if err != nil {
+    ascii = raw
+  }
+  ascii = strings.ToLower(ascii)
+  //Keep only ASCII [a-z0-9]; collapse everything else into a single '-'.
+  var b strings.Builder
+  b.Grow(len(ascii))
+  pendingHyphen := false
+  for idx := 0; idx < len(ascii); idx++ {
+    c := ascii[idx]
+    isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+    if isAlphaNum {
+      if pendingHyphen && b.Len() > 0 {
+        b.WriteByte('-')
+      }
+      b.WriteByte(c)
+      pendingHyphen = false
+    } else if b.Len() > 0 {
+      pendingHyphen = true
+    }
+  }
+  slug := b.String()
+  //Guard blocked prefixes/suffixes and purely numeric or too-short values.
+  for _, pf := range blockedPrefixes {
+    if strings.HasPrefix(slug, pf) {
+      slug = "s-" + slug
+      break
+    }
+  }
+  //
+  if slug == "" || len(slug) < minSlugLen || isAllDigits(slug) {
+    if slug == "" {
+      slug = "slug"
+    } else {
+      slug = "s-" + slug
+    }
+    //len(slug) is already at least 3 whenever slug is non-empty; this branch is now purely a safety net. But if the minSlugLen
+    //is raised later (say to 4 or 5), then the branch will sastify the minimum.
+    if len(slug) < minSlugLen {
+      slug += strings.Repeat("0", minSlugLen - len(slug))
+    }
+  }
+  //Cap at 63 bytes without leaving a trailing hyphen.
+  if len(slug) > maxSlugLen {
+    slug = strings.TrimRight(slug[:maxSlugLen], "-")
+  }
+  //
+  for _, sf := range blockedSuffixes {
+    if strings.HasSuffix(slug, sf) {
+      if len(slug) + 2 > maxSlugLen {
+        slug = strings.TrimRight(slug[:maxSlugLen - 2], "-")
+      }
+      slug += "-s"
+      break
+    }
+  }
+  return slug
+}
+
+func isAllDigits(s string) bool {
+  for idx := 0; idx < len(s) /* Reads the length from the string header */; idx++ {
+    if s[idx] < '0' || s[idx] > '9' {
+      return false
+    }
+  }
+  return len(s) > 0  //If empty, returns false.
+}
+
+/***
+EnsureOrLoadTenantDbPassword returns the plaintext PostgreSQL role password for tenantId. If db_pwd_ciphertext is already stored
+on fin.tenants (for example, when retrying a failed provisioning run), it looks up the matching key version in masterKeys and
+decrypts it. Otherwise, it generates, encrypts, and saves a new password under currentKeyVersion.
+***/
+func EnsureOrLoadTenantDbPassword(ctx context.Context, tenantId int) (string, error) {
+  const query = `
+    SELECT
+      db_pwd_ciphertext,
+      db_pwd_key_version
+    FROM fin.tenants
+    WHERE id = $1;
+  `
+  var storedCiphertext *string
+  var storedKeyVersion int16
+  db := GetBsInstance()
+  if err := db.bsPool.QueryRow(ctx, query, tenantId).Scan(&storedCiphertext, &storedKeyVersion); err != nil {
+    return "", fmt.Errorf("Load db_pwd_ciphertext for tenant %d: %w", tenantId, err)
+  }
+  //Reuse the persisted password on retry so we never drift from a role password that 000_tenant_db.sql already applied.
+  if storedCiphertext != nil && *storedCiphertext != "" {
+    key, ok := config.DbPwdMasterKeys[storedKeyVersion]
+    if !ok {
+      return "", fmt.Errorf("Missing master key for version %d (tenant %d)", storedKeyVersion, tenantId)
+    }
+    return loadTenantDbPassword(key, tenantId, *storedCiphertext)
+  }
+  currentKey, ok := config.DbPwdMasterKeys[config.CurrentDbPwdKeyVersion]
+  if !ok {
+    return "", fmt.Errorf("Missing master key for current version %d (tenant %d)", config.CurrentDbPwdKeyVersion, tenantId)
+  }
+  return createAndStoreTenantDbPassword(ctx, currentKey, config.CurrentDbPwdKeyVersion, tenantId)
+}
+
+/***
+loadTenantDbPassword decrypts the stored ciphertext when opening a pool for tenantId.
+***/
+func loadTenantDbPassword(masterKey []byte, tenantId int, storedCiphertext string) (string, error) {
+  /***
+  Bind aad to an immutable column: Pass something that never changes for that tenant row (like
+  []byte(strconv.FormatInt(tenant.Id, 10))) rather than targetUser, so renaming targetUser later will not invalidate the stored
+  ciphertext.
+  ***/
+  aad := []byte(strconv.Itoa(tenantId))
+  plainPwd, err := decryptTenantSecret(masterKey, storedCiphertext, aad)
+  if err != nil {
+    return "", fmt.Errorf("Load tenant %d db password: %w", tenantId, err)
+  }
+  return plainPwd, nil
+}
+
+/***
+decryptTenantSecret decodes and authenticates a value produced by EncryptTenantSecret using the same 32-byte key and aad.
+***/
+func decryptTenantSecret(key []byte, encoded string, aad []byte) (string, error) {
+  if len(key) != 32 {
+    return "", errors.New("Encryption key must be exactly 32 bytes for AES-256")
+  }
+  raw, err := base64.StdEncoding.DecodeString(encoded)
+  if err != nil {
+    return "", fmt.Errorf("Decode ciphertext: %w", err)
+  }
+  block, err := aes.NewCipher(key)
+  if err != nil {
+    return "", fmt.Errorf("Create aes cipher: %w", err)
+  }
+  gcm, err := cipher.NewGCM(block)
+  if err != nil {
+    return "", fmt.Errorf("Create gcm: %w", err)
+  }
+  nonceSize := gcm.NonceSize()
+  if len(raw) < nonceSize {
+    return "", errors.New("Ciphertext too short")
+  }
+  nonce, ciphertext := raw[:nonceSize], raw[nonceSize:]
+  plaintext, err := gcm.Open(nil, nonce, ciphertext, aad)
+  if err != nil {
+    return "", fmt.Errorf("Decrypt tenant secret: %w", err)
+  }
+  return string(plaintext), nil
+}
+
+/***
+createAndStoreTenantDbPassword generates a new random DB password for tenantId, encrypts it with masterKey bound to tenantId,
+persists the ciphertext and keyVersion via SaveTenantDbPassword, and returns the plaintext password in memory for immediate
+psql provisioning.
+***/
+func createAndStoreTenantDbPassword(ctx context.Context, masterKey []byte, keyVersion int16, tenantId int) (string, error) {
+  plainPwd, err := generateTenantDbPassword()
+  if err != nil {
+    return "", err
+  }
+  //Bind ciphertext to the immutable tenant Id so rows cannot be swapped.
+  aad := []byte(strconv.Itoa(tenantId))
+  encrypted, err := EncryptTenantSecret(masterKey, plainPwd, aad)
+  if err != nil {
+    return "", fmt.Errorf("Encrypt tenant %d db password: %w", tenantId, err)
+  }
+  //Save before running psql so a mid-run crash never leaves an orphaned role whose password was discarded.
+  if err := saveTenantDbPassword(ctx, tenantId, encrypted, keyVersion); err != nil {
+    return "", fmt.Errorf("Store tenant %d db password: %w", tenantId, err)
+  }
+  return plainPwd, nil
+}
+
+/***
+saveTenantDbPassword stores the AES-256-GCM encrypted PostgreSQL role password and key version for tenantsId.
+***/
+func saveTenantDbPassword(ctx context.Context, tenantId int, ciphertext string, keyVersion int16) error {
+  /***
+  Practical notes when wiring it into your tenant table
+  * Bind aad to an immutable column. Pass something that never changes for that tenant row (like
+    []byte(strconv.FormatInt(tenant.ID, 10))) rather than targetUser, so renaming targetUser later will not invalidate the
+    stored ciphertext.
+  * Store a key version column alongside it: Adding a small integer column (such as db_pwd_key_version SMALLINT NOT NULL
+    DEFAULT 1) lets you introduce key 2, re-encrypt rows in the background without touching PostgreSQL roles, and retire key 1
+    once no rows reference it.
+  * Column sizing: A 64-character hex password plus a 12-byte nonce and 16-byte GCM authentication tag totals 92 raw bytes,
+    which base64-encodes to 124 ASCII characters—TEXT holds it with no length limit to maintain.
+  ***/
+  //Concurrency: The WHERE ... AND (... OR ...) predicate stops a second worker from overwriting the first worker's ciphertext.
+  const query = `
+    UPDATE fin.tenants
+    SET
+      db_pwd_ciphertext = $1,
+      db_pwd_key_version = $2
+    WHERE id = $3 AND (db_pwd_ciphertext IS NULL OR db_pwd_ciphertext = '');
+  `
+  db := GetBsInstance()
+  tag, err := db.bsPool.Exec(ctx, query, ciphertext, keyVersion, tenantId)
+  if err != nil {
+    return fmt.Errorf("Update db_pwd_ciphertext for tenant %d: %w", tenantId, err)
+  }
+  //
+  if tag.RowsAffected() != 1 {
+    return fmt.Errorf("Update db_pwd_ciphertext for tenant %d: expected 1 row, updated %d", tenantId, tag.RowsAffected())
+  }
+  return nil
+}
 
 func DbSaveUserData(ctx context.Context, userName, partitionName, correlationId string, jsonBytes []byte) bool {
   db := GetBsInstance()
@@ -800,69 +1010,3 @@ func DbFetchUsers(ctx context.Context, lowerBound string, upperBound *string, li
   //Go always passes and returns slices by value, which means it copies and returns the slice header.
   return users
 }
-
-func DbDeleteUser(ctx context.Context, primaryKey int, correlationId string) bool {
-  db := GetBsInstance()
-  //It executes the command and returns a command tag indicating how many rows were affected, without expecting a result set.
-  cmdTag, err := db.bsPool.Exec(ctx, QR_DELETE_USER, primaryKey)
-  if err != nil {
-    logger.LogError(fmt.Sprintf("DbDeleteUser: %v", err), correlationId)
-    return false
-  }
-  //Optional: Verify that a row was actually found and deleted.
-  if cmdTag.RowsAffected() == 0 {
-    logger.LogInfo(fmt.Sprintf("DbDeleteUser: No customer found with id %d", primaryKey), correlationId)
-  } else {
-    logger.LogInfo(fmt.Sprintf("DbDeleteUser: Customer found with id %d", primaryKey), correlationId)
-  }
-  return true
-}
-/***
-func DbProvisionPendingTenant(ctx context.Context, tenant *PendingTenant, correlationId string) bool {
-  if tenant == nil || tenant.DbName == "" {
-    logger.LogError("Provision pending tenant failed: tenant or db_name is empty", correlationId)
-    return false
-  }
-  //Load the persisted password on retry or generate and store a new one before 000_tenant_db.sql creates the tenant role.
-  tenantUserPwd, err := EnsureOrLoadTenantDbPassword(ctx, tenant.Id)
-  if err != nil {
-    logDbProvisionTenant(fmt.Sprintf("Ensure tenant db password for %s failed", tenant.DbName), tenant.Id, err, correlationId)
-    return false
-  }
-  db := GetBsInstance()
-  //Create the physical tenant database outside any transaction (autocommit on pool).
-  ok := ExecuteSqlScripts("000_tenant_db.sql", config.GetEnv[string]("POSTGRES_PATH_TENANT_SCRIPT"),
-    config.GetEnv[string]("POSTGRES_ADMIN_DB"), config.GetEnv[string]("POSTGRES_ADMIN_USER"),
-    tenantUserPwd, correlationId)
-  if !ok {
-    return false
-  }
-  //Activate the tenant so live routing starts serving tenant.Slug.
-  tag, err := db.bsPool.Exec(ctx,
-    `UPDATE fin.tenants
-     SET status = 'active',
-     updated_at = CURRENT_TIMESTAMP
-     WHERE id = $1 AND
-           status IN ('pending', 'active');`, tenant.Id)
-  if err != nil {
-    logDbProvisionTenant(fmt.Sprintf("Activate tenant %s failed", tenant.DbName), tenant.Id, err, correlationId)
-    return false
-  }
-  //
-  if tag.RowsAffected() == 0 {
-    logger.LogError(fmt.Sprintf("Activate tenant failed for tenant_id=%d db_name=%s: no pending or active row found",
-      tenant.Id, tenant.DbName), correlationId)
-    return false
-  }
-  return true
-}
-
-func logDbProvisionTenant(stage string, tenantId int, err error, correlationId string) {
-  var pgErr *pgconn.PgError
-  if errors.As(err, &pgErr) {
-    logger.LogError(fmt.Sprintf("[sqlstate=%s] %s for tenant_id=%d: %s", pgErr.Code, stage, tenantId, pgErr.Message), correlationId)
-    return
-  }
-  logger.LogError(fmt.Sprintf("%s for tenant_id=%d: %s", stage, tenantId, err.Error()), correlationId)
-}
-***/
