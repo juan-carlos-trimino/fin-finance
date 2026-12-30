@@ -265,7 +265,7 @@ func (u WfAdminUsersPages) AdminUsersPages(res http.ResponseWriter, req *http.Re
           if err != nil {
             logger.LogWarning(fmt.Sprintf("Invalid id, resetting to page 1: %v", err), correlationId)
           } else {
-            ok := bank.DbDeleteUser(req.Context(), targetId, correlationId)
+            ok := bank.DbDeleteUserAndTenant(req.Context(), targetId, correlationId)
             if ok {
               logger.LogInfo("User deleted, resetting to page 1.", correlationId)
             } else {

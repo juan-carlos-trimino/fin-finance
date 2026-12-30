@@ -13,7 +13,6 @@ SELECT CONCAT('*** PostgreSQL version: ', (SELECT version()), ' ***') AS msg \gs
 SET lock_timeout = :LOCK_TIMEOUT;
 SELECT 'Confirmation: lock_timeout is set to ' || current_setting('lock_timeout') || '.';
 SELECT pg_advisory_lock(:'LOCK_ID'::bigint);
-
 \qecho Lock (:LOCK_ID) successfully acquired.
 
 -- Define a temporary function in the pg_temp schema.
@@ -52,11 +51,6 @@ SELECT pg_temp.does_db_exist(:'TARGET_DB_NAME')::TEXT AS db_exists \gset
 /********************************************************************************************************************************
                                             *** DATABASE ROLES AND PRIVILEGES ***
 ********************************************************************************************************************************/
--- Suppress notices and errors.
--- SET client_min_messages = 'warning';
-DROP ROLE IF EXISTS admin_role;
--- Restore default message logging.
--- RESET client_min_messages;
 /***
 A Postgres cluster refers to the individual server/instance that's running and hosting (a cluster of) databases. It does not mean
 that multiple servers are setup in a multi-node environment.
@@ -78,7 +72,6 @@ EXCEPTION
 END
 $$;
 
-DROP ROLE IF EXISTS admin_user;
 -- Read the environment variable directly into a psql variable (no CLI args needed).
 \getenv USER_PWD POSTGRES_ADMIN_PASSWORD
 -- Interpolate the psql variable OUTSIDE the DO block into a session setting (Do Not Substitute Inside DO $$ ... $$ Blocks).
@@ -96,8 +89,10 @@ EXCEPTION
     RAISE NOTICE 'Role "admin_user" already exists, skipping...';
 END
 $$;
--- Clear the session setting.
+-- Ensures the plaintext password does not sit in the session's custom GUC settings for the rest of the script.
 RESET session.user_pwd;
+-- Required on both brand-new installs and re-runs so every session starts as admin_role.
+ALTER ROLE admin_user SET role = 'admin_role';
 
 /********************************************************************************************************************************
                                                      *** DATABASE ***
@@ -115,10 +110,9 @@ WITH
 /********************************************************************************************************************************
                              *** DATABASE ROLES AND PRIVILEGES (Database-level privileges) ***
 ********************************************************************************************************************************/
-GRANT CONNECT ON DATABASE :"TARGET_DB_NAME" TO admin_user;
--- GRANT ALL PRIVILEGES ON DATABASE finances TO admin_role;
--- Revoke all privileges that are granted by default to the 'public' role.
+-- Revoke default PUBLIC privileges first, then grant CONNECT to the admin_user role.
 REVOKE ALL ON DATABASE :"TARGET_DB_NAME" FROM public;
+GRANT CONNECT ON DATABASE :"TARGET_DB_NAME" TO admin_user;
 
 -- Connect to the database; instantly unlocks Lock 1.
 \c :"TARGET_DB_NAME"
@@ -138,8 +132,18 @@ What happens in the brief gap during \c :"TARGET_DB_NAME"
     inside 000_*.sql idempotent (CREATE SCHEMA IF NOT EXISTS fin;, CREATE TABLE IF NOT EXISTS fin.migration_history ...;) ensures
     even that rare overlap leaves the database in the exact same state.
 ***/
-SET lock_timeout = '5s';
+SET lock_timeout = :LOCK_TIMEOUT;
 SELECT pg_advisory_lock(:'LOCK_ID'::bigint);
+
+/***
+Notice that you removed ALL privileges from 'public' at the database level, but not at the schema level of the database. If you
+remove all privileges from the schema as well, then normal Postgres commands would not work for many users without resetting
+additional privileges.
+Note that starting with Postgres 15 the 'public' role can NO longer create anything by default, regardless of the schema.
+
+Lock down public while still connected as the bootstrap superuser.
+***/
+REVOKE CREATE ON SCHEMA public FROM public;
 
 /***
 Set the session to the new role. The role that is in force at the time of an object creation will own the object. Essentially,
@@ -164,14 +168,6 @@ CREATE SCHEMA IF NOT EXISTS fin;
                              *** DATABASE ROLES AND PRIVILEGES (Schema-level privileges) ***
 ********************************************************************************************************************************/
 GRANT USAGE ON SCHEMA fin TO admin_role;
-/***
-Notice that you removed ALL privileges from 'public' at the database level, but not at the schema level of the database. If you
-remove all privileges from the schema as well, then normal Postgres commands would not work for many users without resetting
-additional privileges.
-Note that starting with Postgres 15 the 'public' role can NO longer create anything by default, regardless of the schema.
-***/
-REVOKE CREATE ON SCHEMA public FROM public;
-
 /***
 Set the search path to look for objects in your schema.
 The role must have been granted USAGE privileges on your schema, otherwise the path will be ignored for your schema.
@@ -400,7 +396,7 @@ CREATE TABLE IF NOT EXISTS fin.tenants(
   -- statements -- not inline on a column definition.
   CONSTRAINT idx_tenants_slug_covering
     UNIQUE (slug)
-    INCLUDE (id, db_name, status),
+    INCLUDE (id, db_name, db_user, status),
   -- An 'active' row can never exist without an encrypted role password.
   CONSTRAINT check_tenants_active_requires_db_pwd
     CHECK(status <> 'active' OR (db_pwd_ciphertext IS NOT NULL AND db_pwd_ciphertext <> ''))
@@ -611,6 +607,37 @@ DECLARE
 --This block encloses the executable logic of the stored procedure's body.
 BEGIN
   /***
+  When the first signup run inserts into fin.credentials, fin.customers, and fin.tenants (status = 'pending') and commits, a later
+  failure inside EnsureOrLoadTenantDbPassword or ProvisionPendingTenant leaves those rows committed. Calling
+  fin.register_pending_tenant a second time then hits the UNIQUE constraints on user_name or email in fin.credentials.
+  ***/
+  SELECT
+    t.id,
+    t.slug,
+    t.db_name,
+    t.db_user
+  INTO
+    o_tenant_id,
+    o_slug,
+    o_db_name,
+    o_db_user
+  FROM fin.credentials AS c
+  JOIN fin.tenants AS t
+  ON t.id = c.id
+  WHERE c.user_name = p_user_name AND
+        c.email = p_email AND
+        t.status = 'pending' AND
+        -- The submitted password matches the stored password hash so a stranger cannot hijack someone else's pending signup.
+        c.password_hash = crypt(p_password, c.password_hash)
+  LIMIT 1;
+  -- If a matching pending tenant was found with the same password, return its existing identifiers so ProvisionPendingTenant can
+  -- resume without re-inserting.
+  IF FOUND THEN
+    RETURN;
+  END IF;
+  /***
+  No matching pending row to resume: hash the password once for a fresh signup.
+
   How control flows on a duplicate username or email: INSERT INTO fin.credentials sits outside the inner block, so its 23505
   (unique_violation) jumps straight to the outer EXCEPTION block, rolls back fin.customers too, and preserves ERRCODE = '23505'
   and CONSTRAINT for pgx.
@@ -823,7 +850,8 @@ $$;
 
 CREATE OR REPLACE PROCEDURE fin.prepare_tenant_deletion(
   IN p_user_id INT,
-  INOUT o_db_name TEXT DEFAULT NULL
+  INOUT o_db_name TEXT DEFAULT NULL,
+  INOUT o_db_user TEXT DEFAULT NULL
 )
 LANGUAGE PLPGSQL
 AS $$
@@ -854,7 +882,8 @@ BEGIN
     status = 'disabled',
     updated_at = CURRENT_TIMESTAMP
   WHERE id = p_user_id
-  RETURNING db_name INTO o_db_name;
+  RETURNING db_name, db_user
+  INTO o_db_name, o_db_user;
 END;
 $$;
 

@@ -70,14 +70,6 @@ var (
     "þ", "th", "Þ", "th")
 )
 
-
-
-
-
-
-
-
-
 type PendingTenant struct{
   Id int
   Slug string
@@ -128,16 +120,16 @@ func NormalizeSlug(raw string) string {
   //Guard blocked prefixes/suffixes and purely numeric or too-short values.
   for _, pf := range blockedPrefixes {
     if strings.HasPrefix(slug, pf) {
-      slug = "t-" + slug
+      slug = "s-" + slug
       break
     }
   }
   //
   if slug == "" || len(slug) < minSlugLen || isAllDigits(slug) {
     if slug == "" {
-      slug = "tenant"
+      slug = "slug"
     } else {
-      slug = "t-" + slug
+      slug = "s-" + slug
     }
     //len(slug) is already at least 3 whenever slug is non-empty; this branch is now purely a safety net. But if the minSlugLen
     //is raised later (say to 4 or 5), then the branch will sastify the minimum.
@@ -145,16 +137,19 @@ func NormalizeSlug(raw string) string {
       slug += strings.Repeat("0", minSlugLen - len(slug))
     }
   }
-  //
-  for _, sf := range blockedSuffixes {
-    if strings.HasSuffix(slug, sf) {
-      slug += "-t"
-      break
-    }
-  }
   //Cap at 63 bytes without leaving a trailing hyphen.
   if len(slug) > maxSlugLen {
     slug = strings.TrimRight(slug[:maxSlugLen], "-")
+  }
+  //
+  for _, sf := range blockedSuffixes {
+    if strings.HasSuffix(slug, sf) {
+      if len(slug) + 2 > maxSlugLen {
+        slug = strings.TrimRight(slug[:maxSlugLen - 2], "-")
+      }
+      slug += "-s"
+      break
+    }
   }
   return slug
 }
